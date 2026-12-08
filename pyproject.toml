@@ -1,0 +1,46 @@
+[project]
+name = "investment-advisory-agent"
+version = "0.1.0"
+description = "KI-Wertpapierberatungs-Agent – Prototyp: Advisory Core (DDD) + Agent Service (LangGraph)"
+requires-python = ">=3.12"
+dependencies = ["advisory", "advisory-agent"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+advisory = { workspace = true }
+advisory-agent = { workspace = true }
+
+[tool.uv.workspace]
+members = ["backend", "agent"]
+
+[dependency-groups]
+dev = ["pytest>=9", "pytest-asyncio>=1.0", "httpx>=0.28", "import-linter>=2.17"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["backend/tests", "agent/tests"]
+
+[tool.importlinter]
+root_packages = ["advisory", "advisory_agent"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Advisory Core kennt weder KI-Frameworks noch den Agenten"
+type = "forbidden"
+source_modules = ["advisory"]
+forbidden_modules = ["advisory_agent", "langgraph", "langchain", "langchain_core", "langchain_anthropic", "langfuse", "anthropic"]
+
+[[tool.importlinter.contracts]]
+name = "Agent spricht mit dem Core nur über die REST-API"
+type = "forbidden"
+source_modules = ["advisory_agent"]
+forbidden_modules = ["advisory"]
+
+[[tool.importlinter.contracts]]
+name = "Domänenschicht ist framework- und infrastrukturfrei"
+type = "forbidden"
+source_modules = ["advisory.profiling.domain", "advisory.suitability.domain", "advisory.recommendation.domain", "advisory.catalog.domain"]
+forbidden_modules = ["fastapi", "psycopg", "psycopg_pool", "advisory.infrastructure"]

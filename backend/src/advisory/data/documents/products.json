@@ -1,0 +1,13 @@
+{
+  "_hinweis": "Synthetische Factsheet-Auszüge für den Prototyp.",
+  "chunks": [
+    {"id": "factsheet-prd-a", "product_id": "prd-a", "source": "Factsheet Nachhaltigkeitsfonds A (synthetisch)", "locator": "Anlagestrategie", "title": "Nachhaltigkeitsfonds A – Anlagestrategie",
+     "text": "Global anlegender Mischfonds mit Schwerpunkt Klimaschutz und erneuerbare Energien. Produkt nach Art. 8 SFDR mit einem Anteil nachhaltiger Investitionen von 60 %. Gesamtrisikoindikator SRI 3, empfohlene Haltedauer 5 Jahre, laufende Kosten 1,20 % p. a."},
+    {"id": "factsheet-prd-b", "product_id": "prd-b", "source": "Factsheet Mischfonds B (synthetisch)", "locator": "Anlagestrategie", "title": "Mischfonds B – Anlagestrategie",
+     "text": "Breit gestreuter Multi-Asset-Fonds aus globalen Aktien und Anleihen mit aktiver Steuerung der Aktienquote. Produkt nach Art. 8 SFDR mit einem Anteil nachhaltiger Investitionen von 35 %. Gesamtrisikoindikator SRI 4, empfohlene Haltedauer 8 Jahre, laufende Kosten 1,45 % p. a."},
+    {"id": "factsheet-prd-c", "product_id": "prd-c", "source": "Factsheet Technologie-ETF C (synthetisch)", "locator": "Anlagestrategie", "title": "Technologie-ETF C – Anlagestrategie",
+     "text": "Passiver ETF auf einen globalen Index großer Technologieunternehmen. Produkt nach Art. 6 SFDR, Anteil nachhaltiger Investitionen 10 %. Gesamtrisikoindikator SRI 5, empfohlene Haltedauer 10 Jahre, laufende Kosten 0,20 % p. a."},
+    {"id": "factsheet-prd-d", "product_id": "prd-d", "source": "Factsheet Anleihefonds D (synthetisch)", "locator": "Anlagestrategie", "title": "Anleihefonds D – Anlagestrategie",
+     "text": "Rentenfonds mit Staats- und Unternehmensanleihen guter Bonität aus dem Euroraum. Produkt nach Art. 8 SFDR mit einem Anteil nachhaltiger Investitionen von 40 %. Gesamtrisikoindikator SRI 2, empfohlene Haltedauer 3 Jahre, laufende Kosten 0,60 % p. a. Zielmarktdaten des Emittenten liegen derzeit nicht vor."}
+  ]
+}

@@ -1,0 +1,14 @@
+scheme_version: risk-scoring-1.0
+status: APPROVED
+questions:
+  Q1: {label: Anlageziel, options: [Kapitalerhalt, Einkommen, Vermögensaufbau, Wachstum, Spekulation]}
+  Q2: {label: Anlagehorizont, options: ["< 2 J.", "2–4 J.", "5–7 J.", "8–12 J.", "> 12 J."]}
+  Q3: {label: "Reaktion auf −20 %", options: [alles verkaufen, teilweise verkaufen, halten, nachkaufen, deutlich nachkaufen]}
+  Q4: {label: "Verlusttragfähigkeit (Anteil am Vermögen)", options: ["< 5 %", "5–10 %", "10–20 %", "20–35 %", "> 35 %"]}
+  Q5: {label: Erfahrung, options: [keine, Sparprodukte, "Fonds / ETF", Aktien, Derivate]}
+bands:                      # Summe 0–20 → Risikoklasse
+  - {max: 4, risk_class: A}
+  - {max: 8, risk_class: B}
+  - {max: 12, risk_class: C}
+  - {max: 16, risk_class: D}
+  - {max: 20, risk_class: E}

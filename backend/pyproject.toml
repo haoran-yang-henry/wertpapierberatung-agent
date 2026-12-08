@@ -1,0 +1,24 @@
+[project]
+name = "advisory"
+version = "0.1.0"
+description = "Advisory Core – DDD-Backend für F01 Kundenprofil, F02 Geeignetheit, F03 Empfehlung"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi==0.165.2",
+  "uvicorn[standard]>=0.56",
+  "pydantic>=2.14",
+  "pydantic-settings>=2.16",
+  "psycopg[binary,pool]>=3.3",
+  "pyyaml>=6",
+  "alembic>=1.14,<2",
+]
+
+[project.scripts]
+advisor-ingest = "advisory.knowledge.ingest:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/advisory"]

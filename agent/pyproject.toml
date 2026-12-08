@@ -1,0 +1,24 @@
+[project]
+name = "advisory-agent"
+version = "0.1.0"
+description = "Agent Service – LangGraph-Orchestrierung über der Advisory-Core-API"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi==0.165.2",
+  "uvicorn[standard]>=0.56",
+  "httpx>=0.28",
+  "pydantic-settings>=2.16",
+  "langgraph==1.2.25",
+  "langgraph-checkpoint-postgres==3.2.1",
+  "langchain==1.5.2",
+  "langchain-anthropic==1.9.0",
+  "langfuse==5.3.0",
+  "psycopg[binary,pool]>=3.3",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/advisory_agent"]

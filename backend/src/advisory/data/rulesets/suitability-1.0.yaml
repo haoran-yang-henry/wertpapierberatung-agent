@@ -1,0 +1,89 @@
+# Regelkatalog Geeignetheitsprüfung – fachlich freigegebene Konfiguration (Demo).
+# Änderungen nur über Review durch Compliance (Vier-Augen-Prinzip); die Prüfsumme wird
+# jeder Eignungsprüfung mitgegeben, damit Ergebnisse reproduzierbar bleiben.
+ruleset:
+  id: suitability
+  version: "1.0"
+  status: APPROVED
+  approved_by: "Compliance (Demo)"
+  valid_from: "2026-12-01"
+
+tables:
+  risk_class_order: [A, B, C, D, E]
+  sri_to_risk_class: {1: A, 2: A, 3: B, 4: C, 5: D, 6: E, 7: E}
+  loss_factor: {A: 0.05, B: 0.10, C: 0.20, D: 0.35, E: 1.00}
+  knowledge_level_order: [Basis, Erweitert, Experte]
+
+rules:
+  - id: R-01
+    criterion: Risikoklasse
+    operator: lte_ordinal
+    left: product.risk_class
+    right: profile.risk_class
+    order: risk_class_order
+    reference: "DelVO 2017/565 Art. 54 Abs. 2 lit. a"
+    locators: [delvo-2017-565-art54-2a]
+
+  - id: R-02
+    criterion: Anlagehorizont
+    operator: lte
+    left: product.holding_years
+    right: profile.horizon_years
+    unit: "J."
+    reference: "DelVO 2017/565 Art. 54 Abs. 2 lit. a"
+    locators: [delvo-2017-565-art54-2a, richtlinie-kap3-3]
+
+  - id: R-03
+    criterion: Verlusttragfähigkeit
+    operator: lte
+    left: {mul: [context.amount_eur, {lookup: loss_factor, key: product.risk_class}]}
+    right: profile.loss_capacity_eur
+    unit: "€"
+    label: Verlustpotenzial
+    reference: "DelVO 2017/565 Art. 54 Abs. 2 lit. b"
+    locators: [delvo-2017-565-art54-2b, richtlinie-kap3-2]
+
+  - id: R-04
+    criterion: Kenntnisse und Erfahrungen
+    operator: is_true
+    left: {lookup: profile.knowledge, key: product.knowledge_category}
+    reference: "DelVO 2017/565 Art. 54 Abs. 2 lit. c, Art. 55"
+    locators: [delvo-2017-565-art54-2c, delvo-2017-565-art55]
+
+  - id: R-05
+    criterion: Zielmarkt
+    operator: in_target_market        # Kundenkategorie, Kenntnisstufe, Anlageziel; negativer Zielmarkt
+    left: profile
+    right: product.target_market      # fehlt → UNKNOWN
+    reference: "MiFID II Art. 16 Abs. 3, Art. 24 Abs. 2"
+    locators: [mifid2-art24-2, mifid2-art16-3, richtlinie-kap4]
+
+  - id: R-06
+    criterion: Datenbasis
+    operator: all_true
+    left: [context.profile_valid, product.master_data_complete]
+    fail_outcome: UNKNOWN             # Datenlücken führen zur manuellen Prüfung, nicht zur Ablehnung
+    reference: "Interne Beratungsrichtlinie (Demo) Kap. 2.4"
+    locators: [richtlinie-kap2-4]
+
+  - id: R-07
+    criterion: Nachhaltigkeitspräferenz
+    applies_if: {exists: profile.sustainability_pref.min_share_pct}   # sonst PASS mit Hinweis
+    operator: gte
+    left: product.sustainable_share_pct
+    right: profile.sustainability_pref.min_share_pct
+    unit: "%"
+    reference: "DelVO 2017/565 Art. 54 Abs. 2 lit. a i. d. F. DelVO 2021/1253"
+    locators: [delvo-2017-565-art54-2a-nachhaltigkeit, delvo-2017-565-art2-7]
+
+portfolio_rules:
+  - id: R-03P
+    criterion: Verlusttragfähigkeit (Portfolio)
+    description: "Σ Betrag × Verlustfaktor ≤ Verlusttragfähigkeit"
+    reference: "DelVO 2017/565 Art. 54 Abs. 2 lit. b"
+    locators: [delvo-2017-565-art54-2b, richtlinie-kap3-2]
+
+aggregation:
+  any_fail: NOT_SUITABLE
+  any_unknown: REVIEW_REQUIRED
+  otherwise: SUITABLE

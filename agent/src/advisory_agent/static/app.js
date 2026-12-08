@@ -1,0 +1,1361 @@
+/* Berater-UI des Prototyps: SSE-Protokoll v1 (Spec §6.9) → Chat, Ergebniskarten, LangGraph-Trace, HITL, Audit. */
+"use strict";
+
+const $ = (s) => document.querySelector(s);
+const el = (tag, attrs = {}, ...kids) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") n.className = v;
+    else if (k === "html") n.innerHTML = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) n.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined) n.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  return n;
+};
+const fmtEur = (v) => v == null ? "–" : `${Number(v).toLocaleString("de-DE", { maximumFractionDigits: 2 })} €`;
+const fmtNum = (v, d = 2) => Number(v).toLocaleString("de-DE", { minimumFractionDigits: d, maximumFractionDigits: d });
+const STATUS_DE = { SUITABLE: "geeignet", NOT_SUITABLE: "nicht geeignet", REVIEW_REQUIRED: "Prüfung erforderlich" };
+const API_VERSION = 2;  // muss zu /agent/config passen: sonst läuft noch ein älterer Agent-Dienst mit neuen Dateien
+const RECOMMEND_PROMPT = "Welche Produkte passen?";
+const RULES_PROMPT = "Welche Regeln gelten für diese Beratung?";
+const RULE_HINT = {
+  "R-04": "Kenntnisse und Erfahrungen des Kunden zur Produktkategorie (Kundenprofil)",
+  "R-05": "Zielmarkt des Emittenten (EMT), abgeglichen mit Kundengattung, Kenntnisstufe und Anlagezielen aus dem Kundenprofil",
+};
+
+const S = { session: null, running: false, creating: false, run: null, navigation: 0,
+  streamController: null, values: {}, pending: null, activeSteps: new Map(), progressSteps: new Map() };
+const STEP_STAGE = {
+  load_context: "profile", extract_profile: "profile", apply_profile_changes: "profile",
+  plan_assessments: "assessment", assess_product: "assessment", collect_assessments: "assessment",
+  recommend: "recommendation", explain: "recommendation", check_explanation: "recommendation",
+  confirm_selection: "confirmation", recheck_and_confirm: "confirmation",
+  run_assessment: "assessment", confirm_assessment: "confirmation",
+};
+const PROGRESS_PHASE = {
+  load_context: "Kundenprofil prüfen", extract_profile: "Kundenprofil prüfen", profile_blocked: "Kundenprofil prüfen",
+  research_assessment: "Quellen recherchieren", plan_assessments: "Geeignetheit prüfen", assess_product: "Geeignetheit prüfen",
+  collect_assessments: "Geeignetheit prüfen", run_assessment: "Geeignetheit prüfen",
+  recommend: "Empfehlung erstellen", explain: "Ergebnis erklären", check_explanation: "Ergebnis erklären",
+  explain_assessment: "Ergebnis erklären", confirm_selection: "Beraterbestätigung", recheck_and_confirm: "Beraterbestätigung",
+  confirm_assessment: "Beraterbestätigung", confirm_profile: "Beraterbestätigung", apply_profile_changes: "Beraterbestätigung",
+  qa_agent: "Rückfrage beantworten", out_of_scope: "Anfrage klären",
+};
+const PROGRESS_STATUS = { done: "Erledigt", active: "Läuft", wait: "Offen", failed: "Unterbrochen" };
+const PROGRESS_PRIORITY = { done: 0, active: 1, wait: 2, failed: 3 };
+
+// ------------------------------------------------------------------ HTTP / SSE
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { headers: { "content-type": "application/json" }, ...opts });
+  const body = r.headers.get("content-type")?.includes("json") ? await r.json() : await r.text();
+  if (!r.ok) throw Object.assign(new Error(errorDetail(body, r.statusText)), { status: r.status, body });
+  return body;
+}
+
+function errorDetail(body, fallback) {
+  return Array.isArray(body?.detail) ? body.detail.map((item) => item.msg).join(" · ") : body?.detail || fallback;
+}
+
+// Läufe laufen serverseitig unabhängig von der Verbindung weiter (runs.py). Jedes SSE-Ereignis trägt eine ID;
+// bricht die Verbindung ab, hängt sich die UI mit after=<letzte ID> wieder an den laufenden Lauf an.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function readSse(response, track) {
+  const reader = response.body.getReader(), dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buf = (buf + dec.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+    let i;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      const raw = buf.slice(0, i); buf = buf.slice(i + 2);
+      let event = "message", id = null; const data = [];
+      for (const line of raw.split("\n")) {
+        if (!line || line.startsWith(":")) continue;
+        const [k, ...rest] = line.split(":"); const v = rest.join(":").replace(/^ /, "");
+        if (k === "event") event = v; else if (k === "data") data.push(v); else if (k === "id") id = Number(v);
+      }
+      if (!data.length) continue;
+      if (track.signal.aborted) return;
+      const payload = JSON.parse(data.join("\n"));
+      if (id) track.lastId = id;
+      if (event === "run_started") track.runId = payload.run_id;
+      if (event === "run_completed") track.completed = true;
+      handle(event, payload, track);
+    }
+  }
+}
+
+function problemText(status, text) {
+  try { return errorDetail(JSON.parse(text), text); } catch { return `${status}: ${text}`; }
+}
+
+async function reattach(track) {
+  for (let attempt = 1; !track.signal.aborted && !track.completed && attempt <= 5; attempt++) {
+    $("#runState").textContent = `Verbindung unterbrochen – hänge mich wieder an (${attempt}/5) …`;
+    await sleep(300 * attempt);
+    const r = await fetch(`/agent/sessions/${track.sessionId}/runs/${track.runId}/events?after=${track.lastId}`,
+      { headers: { accept: "text/event-stream" }, signal: track.signal }).catch(() => null);
+    if (r?.status === 404) return;  // anderer Prozess oder Neustart: Sitzungsstand laden, ggf. fortsetzen
+    if (r?.ok) await readSse(r, track).catch(() => {});
+  }
+}
+
+async function stream(path, body) {
+  const controller = new AbortController();
+  S.streamController = controller;
+  setRunning(true);
+  const track = { runId: null, lastId: 0, completed: false, sessionId: S.session.id, signal: controller.signal };
+  try {
+    try {
+      const r = await fetch(path, { method: "POST", headers: { "content-type": "application/json", accept: "text/event-stream" }, body: JSON.stringify(body), signal: track.signal });
+      if (!r.ok) throw Object.assign(new Error(problemText(r.status, await r.text())), { rejected: true });
+      await readSse(r, track);
+    } catch (e) {
+      if (e.rejected || !track.runId) throw e;  // Lauf nie gestartet: normale Fehlermeldung
+    }
+    if (!track.completed) await reattach(track);
+    if (!track.completed) throw new Error("Der Lauf wurde unterbrochen. Der Sitzungsstand wird neu geladen.");
+  } catch (e) {
+    if (!track.signal.aborted) addBubble("error", e.rejected ? e.message : `Verbindung fehlgeschlagen: ${e.message}`);
+  } finally {
+    if (!track.signal.aborted) {
+      try { await refreshState(!track.completed); } catch (e) {
+        if (!track.signal.aborted) addBubble("error", `Beratungsstatus nicht verfügbar: ${e.message}`);
+      } finally {
+        if (!track.signal.aborted) setRunning(false);
+      }
+    }
+  }
+}
+
+async function followActiveRun(run) {
+  // Seite während eines Laufs neu geladen: den Lauf von Beginn an (after=0) aus dem Puffer des Servers zeigen und live
+  // weiter folgen. Er fehlt bewusst im nachgespielten Verlauf, damit nichts doppelt erscheint.
+  if (S.followedRun === run.run_id) return;
+  S.followedRun = run.run_id;
+  const controller = new AbortController();
+  S.streamController = controller;
+  setRunning(true);
+  const track = { runId: run.run_id, lastId: 0, completed: false, sessionId: S.session.id, signal: controller.signal, echo: true };
+  try {
+    const r = await fetch(`/agent/sessions/${track.sessionId}/runs/${run.run_id}/events?after=0`,
+      { headers: { accept: "text/event-stream" }, signal: track.signal });
+    if (r.ok) await readSse(r, track);
+    if (!track.completed) await reattach(track);
+  } catch (e) {
+    if (!track.signal.aborted) addBubble("error", e.message);
+  } finally {
+    if (!track.signal.aborted) {
+      try { await refreshState(!track.completed); } catch (e) {
+        if (!track.signal.aborted) addBubble("error", `Beratungsstatus nicht verfügbar: ${e.message}`);
+      } finally {
+        if (!track.signal.aborted) setRunning(false);
+      }
+    }
+  }
+}
+
+function renderRecover(s) {
+  const box = $("#recoverBox");
+  if (!s.recoverable || S.running) { box?.remove(); return; }
+  if (box) return;
+  $("#feed").append(el("div", { id: "recoverBox", class: "warnbox recover" },
+    el("div", {}, el("b", {}, "Der letzte Lauf wurde unterbrochen"), " (z. B. Neustart oder Core nicht erreichbar). ",
+      "Er wird ab dem letzten Checkpoint fortgesetzt; bereits ausgeführte Core-Schritte werden dank Idempotency-Key nicht doppelt geschrieben."),
+    el("button", { class: "btn small primary", onclick: () => { $("#recoverBox")?.remove(); stream(`/agent/sessions/${S.session.id}/recover`, {}); } }, "Lauf fortsetzen")));
+  scrollFeed();
+}
+
+// ------------------------------------------------------------------ Ereignisse
+
+const H = {
+  run_started(d, ctx) {
+    if (ctx.echo) inputBubble(d);
+    S.activeSteps.clear();
+    renderChecklist();
+    S.run = { explanationCard: null, qaDraft: null, steps: {}, hadExplanation: false };
+    const kind = d.reattach ? "Lauf (wieder angehängt)" : d.recover ? "Fortsetzung nach Abbruch" : d.resume ? "Fortsetzung" : "Lauf";
+    $("#runState").textContent = d.reattach ? "Lauf läuft weiter …" : d.recover ? "Fortsetzung ab letztem Checkpoint …"
+      : d.resume ? "Fortsetzung nach Bestätigung …" : "läuft …";
+    $("#steps").append(el("li", { class: "run" }, `${kind} ${d.run_id}`));
+    if (!d.resume && !d.recover && !d.reattach) S.progressSteps.clear();
+    renderProgress();
+  },
+  step_started(d) {
+    if (STEP_STAGE[d.node]) S.activeSteps.set(d.step_id, STEP_STAGE[d.node]);
+    renderChecklist();
+    const li = el("li", { class: "active", "data-id": d.step_id },
+      el("span", { class: "dot" }),
+      el("div", {}, el("b", {}, d.label), el("span", { class: `c-tag ${d.component === "llm" ? "llm" : ""}` }, d.component.toUpperCase()), el("div", { class: "sum" }, d.node)),
+      el("span", { class: "ms" }, "…"));
+    S.run.steps[d.step_id] = li;
+    $("#steps").append(li);
+    updateProgress(d, "active");
+  },
+  step_completed(d) {
+    S.activeSteps.delete(d.step_id);
+    renderChecklist();
+    const li = S.run.steps[d.step_id];
+    if (li) {
+      li.className = "done";
+      li.querySelector(".sum").textContent = d.summary || "";
+      li.querySelector(".ms").textContent = `${d.duration_ms} ms`;
+      if (d.data_ref) {
+        const ref = d.data_ref;
+        li.querySelector(".sum").append(el("button", { class: "btn small record-ref", onclick: () => openRecord(ref) }, ref.id));
+      }
+    }
+    updateProgress(d, d.node === "profile_blocked" ? "wait" : "done");
+  },
+  profile(d, ctx) { if (!ctx.restore) renderProfile(d.client || S.client, d.profile, d.validation, true); },
+  token(d) {
+    if (d.node === "explain") {
+      if (!S.run.explanationCard) S.run.explanationCard = explanationCard(null);
+      const t = S.run.explanationCard.querySelector(".text");
+      t.textContent += d.text; scrollFeed();
+    } else {
+      if (!S.run.qaDraft) {
+        S.run.qaDraft = el("div", { class: "bubble agent draft" },
+          el("b", {}, "KI-Entwurf · wird geprüft"), el("div", { class: "text" }));
+        $("#feed").append(S.run.qaDraft);
+      }
+      S.run.qaDraft.querySelector(".text").textContent += d.text; scrollFeed();
+    }
+  },
+  result(d) {
+    const p = d.payload;
+    switch (d.type) {
+      case "assessment_set":
+        S.values.assessments = Object.fromEntries(p.assessments.map((a) => [a.product_id, { ...a, profile_version: p.profile_version }]));
+        addCard(matrixCard(p)); break;
+      case "recommendation": S.values.recommendation = p; addCard(recommendationCard(p)); break;
+      case "explanation":
+        S.run.hadExplanation = true;
+        if (S.values.recommendation?.id === p.recommendation_id) S.values.recommendation.has_explanation = true;
+        explanationCard(p); break;
+      case "extraction": addCard(extractionCard(p)); break;
+      case "standalone_assessment":
+        S.values.standalone_assessment = p;
+        if (p.review) setPending(null);
+        renderAssessmentCard(p); break;
+      case "confirmation":
+        if (S.values.recommendation?.id === p.recommendation_id) S.values.recommendation.status = "CONFIRMED";
+        setPending(null);
+        addCard(confirmationCard(p)); break;
+      case "clarification": addCard(el("div", { class: "clarify" }, p.options.map((o) => el("button", { class: "btn small", onclick: () => clarify(o) }, o)))); break;
+      case "answer":
+        if (S.run.qaDraft) { S.run.qaDraft.remove(); S.run.qaDraft = null; }
+        if (!(S.run.hadExplanation && p.intent === "RECOMMEND")) addBubble("agent", p.text);
+        break;
+    }
+    renderChecklist();
+  },
+  guard(d) {
+    const action = d.action === "retry" ? "neuer Versuch mit Feedback" : "Vorlage wird verwendet";
+    addCard(el("div", { class: "card guard" },
+      el("div", { class: "card-head" }, el("h3", {}, `Ausgabe-Guard hat blockiert (Versuch ${d.attempt})`), el("span", { class: "tag" }, action)),
+      el("ul", {}, d.violations.map((v) => el("li", {}, `${v.guard}${v.product_id ? " · " + v.product_id : ""}: ${v.message}`)))));
+    if (S.run.explanationCard) { S.run.explanationCard.remove(); S.run.explanationCard = null; }
+    if (S.run.qaDraft) { S.run.qaDraft.remove(); S.run.qaDraft = null; }
+  },
+  tool(d) {
+    const li = el("li", { class: "tool done" }, el("span", { class: "dot" }), el("div", {}, el("b", {}, `Tool: ${d.tool}`), el("div", { class: "sum" }, d.preview)), el("span", { class: "ms" }, ""));
+    $("#steps").append(li);
+  },
+  warning(d) { $("#feed").append(el("div", { class: "warnbox" }, `⚠ ${d.message}`)); scrollFeed(); },
+  interrupt(d, ctx) {
+    S.lastInterrupt = d;
+    hitlMarker(d);
+    if (ctx.restore) return;
+    setPending(d);
+    if (d.kind !== "confirm_assessment") showInterrupt(d);
+  },
+  run_completed(d, ctx) {
+    completeRun(d);
+    if (ctx.restore) return;
+    refreshAudit().catch(console.warn);
+    refreshSessions().catch(console.warn);
+  },
+  error(d) { addBubble("error", `${d.title}: ${d.detail}`); },
+};
+
+function completeRun(d) {
+  S.activeSteps.clear();
+  if (!S.replaying && d.status !== "INTERRUPTED") setPending(null);
+  renderChecklist();
+  const parts = [`${d.status}`, d.audit_seq ? `Audit #${d.audit_seq}` : null].filter(Boolean);
+  const line = el("div", { class: "meta-line" }, `— ${parts.join(" · ")} —`);
+  if (d.trace_url) line.append(el("a", { href: d.trace_url, target: "_blank", rel: "noopener" }, "Langfuse-Trace ↗"));
+  $("#feed").append(line); scrollFeed();
+  $("#runState").textContent = d.status === "INTERRUPTED" ? "wartet auf Bestätigung" : "";
+  if (d.status === "FAILED" || d.status === "INTERRUPTED") {
+    const state = d.status === "FAILED" ? "failed" : "wait";
+    for (const [stepId, li] of Object.entries(S.run.steps)) {
+      if (!li.classList.contains("active")) continue;
+      li.className = state;
+      li.querySelector(".ms").textContent = PROGRESS_STATUS[state];
+      const step = S.progressSteps.get(stepId);
+      if (step) step.state = state;
+    }
+    renderProgress();
+  }
+}
+
+// ctx.echo: Eingabe des Beraters aus run_started zeigen (Wiederanhängen, Verlauf). ctx.restore: Verlauf nachspielen –
+// keine Dialoge, keine Statusabfragen; den gültigen Stand setzt danach der Checkpoint (renderState).
+function handle(event, data, ctx = {}) {
+  try { Flow.event(event, data); } catch (e) { console.error("LangGraph-Ansicht", event, e); }
+  try { (H[event] || (() => {}))(data, ctx); } catch (e) { console.error(event, data, e); }
+}
+
+// ------------------------------------------------------------------ Feed
+
+function scrollFeed() { const f = $("#feed"); f.scrollTop = f.scrollHeight; }
+function addBubble(kind, text) {
+  const b = el("div", { class: `bubble ${kind}` }, kind === "agent" ? richText(text) : text);
+  $("#feed").append(b); scrollFeed(); return b;
+}
+
+// Antworten des Q&A-Agenten enthalten einfaches Markdown (fett, Listen, Überschriften, Tabellen). Als Text-, <strong>-
+// und Tabellenknoten aufbauen – nie als HTML, die Antwort bleibt unvertrauenswürdige Modellausgabe.
+const MD_ROW = /^\s*\|.*\|\s*$/;
+const MD_RULE = /^(?=.*\|)\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+function inlineText(target, line) {
+  const parts = line.split("**");
+  const balanced = parts.length % 2 === 1;
+  parts.forEach((part, j) => {
+    if (!part) return;
+    if (j % 2 === 0) target.append(part);
+    else if (balanced || j < parts.length - 1) target.append(el("strong", {}, part));
+    else target.append(`**${part}`);
+  });
+  return target;
+}
+function mdTable(rows) {
+  const cells = (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+  const [head, ...body] = rows.map(cells);
+  return el("table", { class: "md-table" },
+    el("thead", {}, el("tr", {}, head.map((c) => inlineText(el("th"), c)))),
+    el("tbody", {}, body.map((r) => el("tr", {}, head.map((_, k) => inlineText(el("td"), r[k] ?? ""))))));
+}
+function richText(text) {
+  const frag = document.createDocumentFragment();
+  const lines = String(text ?? "").split("\n");
+  let first = true;
+  for (let i = 0; i < lines.length; i++) {
+    if (MD_ROW.test(lines[i]) && MD_RULE.test(lines[i + 1] ?? "")) {
+      const rows = [lines[i]];
+      for (i += 2; i < lines.length && MD_ROW.test(lines[i]); i++) rows.push(lines[i]);
+      if (frag.lastChild?.nodeType === Node.TEXT_NODE && frag.lastChild.data === "\n") frag.lastChild.remove();
+      frag.append(mdTable(rows));
+      while (i < lines.length && !lines[i].trim()) i++;  // Leerzeilen um die Tabelle übernimmt der Abstand im CSS
+      i--; first = true;
+      continue;
+    }
+    if (!first) frag.append("\n");
+    first = false;
+    let line = lines[i];
+    const heading = line.match(/^#{1,4}\s+(.*)$/);
+    if (heading) { frag.append(el("strong", {}, heading[1])); continue; }
+    const bullet = line.match(/^(\s*)[-*]\s+(.*)$/);
+    if (bullet) { frag.append(`${bullet[1]}• `); line = bullet[2]; }
+    inlineText(frag, line);
+  }
+  return frag;
+}
+function addCard(node) { const w = el("div", { class: "result" }, node); $("#feed").append(w); scrollFeed(); return w; }
+
+const DECISION_TEXT = {
+  confirm_profile: { APPROVE: "Entscheidungen zur Notiz übernommen", CANCEL: "Profilaktualisierung abgebrochen" },
+  confirm_selection: { APPROVE: "Auswahl bestätigt", EDIT: "Auswahl geändert und bestätigt", REJECT: "Auswahl verworfen" },
+  confirm_assessment: { APPROVE: "Prüfergebnis bestätigt", CANCEL: "Prüfung ohne Bestätigung beendet" },
+};
+const HITL_TEXT = {
+  confirm_profile: "Profiländerungen aus der Notiz warten auf Ihre Entscheidung",
+  confirm_selection: "Die Auswahl wartet auf Ihre Bestätigung",
+  confirm_assessment: "Das Prüfergebnis wartet auf Ihre Bestätigung",
+};
+const decisionText = (kind, decision) => DECISION_TEXT[kind]?.[decision] || "Entscheidung übermittelt";
+
+function noteBubble(note) {
+  const b = el("div", { class: "bubble advisor note" },
+    el("div", {}, el("span", { class: "clip", "aria-hidden": "true" }, "📎"), " Gesprächsnotiz · ",
+      `${Number(note.chars || 0).toLocaleString("de-DE")} Zeichen`),
+    note.preview ? el("div", { class: "note-preview" }, `${note.preview}${note.chars > note.preview.length ? " …" : ""}`) : null);
+  $("#feed").append(b); scrollFeed();
+  return b;
+}
+
+// Eingabe des Beraters aus dem Ereignis run_started – beim Nachspielen des Verlaufs und beim Wiederanhängen.
+function inputBubble(d) {
+  const input = d.input || {};
+  if (d.recover) return;
+  if (d.resume) { addBubble("advisor", decisionText(S.lastInterrupt?.kind, input.decision?.decision)); return; }
+  if (input.attachment) noteBubble(input.attachment);
+  else if (input.message) addBubble("advisor", input.message);
+}
+
+function hitlMarker(d) {
+  const open = el("button", { class: "btn small", onclick: () => { if (S.pending?.interrupt_id === d.interrupt_id) showInterrupt(S.pending); } }, "Öffnen");
+  $("#feed").append(el("div", { class: "hitl-marker", "data-interrupt": d.interrupt_id },
+    el("span", { class: "badge-hitl" }, "Human-in-the-Loop"), el("span", { class: "hitl-text" }, HITL_TEXT[d.kind] || "Bestätigung erforderlich"), open));
+  markHitl();
+  scrollFeed();
+}
+
+function markHitl() {
+  document.querySelectorAll(".hitl-marker").forEach((m) => m.classList.toggle("open", m.dataset.interrupt === S.pending?.interrupt_id));
+}
+
+function matrixCard(p) {
+  const items = p.assessments;
+  const rules = items[0]?.criteria.map((c) => [c.rule_id, c.criterion]) || [];
+  return el("div", { class: "card" },
+    el("div", { class: "card-head" }, el("h3", {}, "Eignungsmatrix (F02)"), el("span", { class: "tag" }, `Profil v${p.profile_version} · Betrag ${fmtEur(p.amount_eur)} · regelbasiert, ohne LLM`)),
+    el("div", { class: "table-scroll" }, el("table", { class: "matrix" },
+      el("thead", {}, el("tr", {}, el("th", {}, "Kriterium"), items.map((a) => el("th", {}, a.product_name, el("br"), el("span", { class: `status-badge ${a.status}` }, STATUS_DE[a.status]))))),
+      el("tbody", {}, rules.map(([rid, name]) => el("tr", {},
+        el("td", { title: RULE_HINT[rid] || null }, el("span", { class: "rid" }, rid), name),
+        items.map((a) => {
+          const c = a.criteria.find((x) => x.rule_id === rid);
+          const icon = { PASS: "✓", FAIL: "✗", UNKNOWN: "?" }[c.outcome];
+          return el("td", {}, el("span", { class: `cell ${c.outcome}`, title: `${c.detail}\n${c.reference}` }, el("span", { class: "ic" }, icon), el("span", { class: "d" }, c.detail)));
+        })))))));
+}
+
+function renderAssessmentCard(p) {
+  const a = p.assessment;
+  const criteria = a.criteria.filter((c) => c.rule_id === "R-01" || c.rule_id === "R-02" || c.outcome !== "PASS");
+  const outcome = { PASS: "Erfüllt", FAIL: "Nicht erfüllt", UNKNOWN: "Offen" };
+  const card = el("article", { class: "card assessment-case", "data-assessment": a.id },
+    el("div", { class: "card-head" }, el("h3", {}, "Geeignetheitsprüfung"),
+      el("span", { class: `status-badge ${a.status}` }, STATUS_DE[a.status])),
+    el("dl", { class: "facts" }, el("dt", {}, "Anlagebetrag"), el("dd", {}, fmtEur(a.amount_eur)),
+      el("dt", {}, "Anlagehorizont"), el("dd", {}, p.horizon_years == null ? "–" : `${p.horizon_years} Jahre`),
+      el("dt", {}, "Risikoprofil"), el("dd", {}, p.risk_profile === "C" ? "Moderat (C)" : p.risk_profile ?? "–"),
+      el("dt", {}, "Produkt"), el("dd", {}, a.product_name)),
+    el("h4", {}, "Quellen recherchieren"),
+    el("ul", {}, p.sources.map((s) => el("li", {}, el("details", {},
+      el("summary", {}, `${s.source} · ${s.locator}`), el("p", {}, s.text))))),
+    el("h4", {}, "Regeln prüfen"),
+    el("ul", { class: "assessment-checks" }, criteria.map((c) => el("li", { class: c.outcome },
+      el("strong", {}, `${c.rule_id} · ${c.criterion}`), ` · ${outcome[c.outcome]} · ${c.detail}`,
+      el("small", {}, c.reference)))),
+    el("details", {}, el("summary", {}, "Alle Regeln ansehen"), matrixCard({ ...a, assessments: [a] })),
+    el("h4", {}, "Prüfergebnis erklären"), el("p", {}, p.explanation),
+    el("small", { class: "muted" }, p.model === "Vorlage" ? "Regelbasierte Vorlage" : `Erläuterung mit ${p.model} priorisiert`),
+    el("div", { class: "assessment-review" }, p.review
+      ? el("span", { class: "status-badge CONFIRMED" }, `Prüfung bestätigt · ${p.review.advisor_id}`)
+      : el("button", { class: "btn primary assessment-review-button", onclick: () => { if (S.pending?.kind === "confirm_assessment") showInterrupt(S.pending); } },
+          "Prüfergebnis prüfen")));
+  // Je Prüfung eine Karte: die Bestätigung aktualisiert ihre Karte, eine neue Prüfung bekommt eine neue.
+  const existing = document.querySelector(`.assessment-case[data-assessment="${CSS.escape(a.id)}"]`);
+  if (existing) existing.replaceWith(card); else addCard(card);
+  updateControls();
+}
+
+function recommendationCard(r) {
+  const card = el("div", { class: "card" },
+    el("div", { class: "card-head" }, el("h3", {}, "Empfehlung (F03)"), el("span", { class: "tag" }, `nur SUITABLE · Fit-Score ohne Provisionen · ${r.id}`)));
+  if (!r.candidates.length) card.append(el("div", { class: "muted" }, "Kein Produkt geeignet – keine Empfehlung (DelVO 2017/565 Art. 54 Abs. 10)."));
+  for (const c of r.candidates) {
+    const f = c.fit;
+    card.append(el("div", { class: "cand" },
+      el("span", { class: "rank" }, c.rank),
+      el("div", {}, el("b", {}, c.product_name), el("div", { class: "parts" }, `ESG ${fmtNum(f.esg)} · Risiko ${fmtNum(f.risk)} · Kosten ${fmtNum(f.cost)} · Themen ${fmtNum(f.themes)}`)),
+      el("div", {}, el("div", { class: "fitnum" }, `Fit ${fmtNum(f.total, 3)}`), el("div", { class: "fitbar" }, el("div", { style: `width:${Math.round(f.total * 100)}%` })))));
+  }
+  for (const e of r.excluded) card.append(el("div", { class: "excl" }, el("b", {}, `✗ ${e.product_name}`), ` – ${e.rules.join("; ")}`));
+  for (const e of r.review_required) card.append(el("div", { class: "excl review" }, el("b", {}, `? ${e.product_name}`), ` – ${e.reason}`));
+  return card;
+}
+
+function explanationCard(p) {
+  let card = S.run?.explanationCard;
+  if (!card) {
+    card = el("div", { class: "card explanation streaming" },
+      el("div", { class: "card-head" }, el("h3", {}, "Begründung"), el("span", { class: "label" }, "Entwurf · wird geprüft (G-01…G-05)")),
+      el("div", { class: "text" }));
+    addCard(card);
+    if (S.run) S.run.explanationCard = card;
+  }
+  if (p) {
+    const tpl = p.generated_by?.model === "template";
+    card.classList.remove("streaming");
+    card.querySelector(".card-head").replaceChildren(
+      el("h3", {}, "Begründung"),
+      el("span", { class: `label ${tpl ? "tpl" : ""}` }, tpl ? `Vorlage · ${p.generated_by?.reason || "deterministisch"}` : `${p.label} · ${p.generated_by?.model}`));
+    card.querySelector(".text").textContent = p.text;
+    if (S.run) S.run.explanationCard = null;
+  }
+  scrollFeed();
+  return card;
+}
+
+function extractionCard(x) {
+  return el("div", { class: "card" },
+    el("div", { class: "card-head" }, el("h3", {}, "Notizauswertung (F01)"), el("span", { class: "tag" }, `${x.extracted_by?.model || ""} · Basis Profil v${x.base_version}`)),
+    el("div", { class: "table-scroll" }, el("table", { class: "changes" },
+      el("thead", {}, el("tr", {}, ["Feld", "Profil", "Notiz", "Beleg", "Status"].map((h) => el("th", {}, h)))),
+      el("tbody", {}, x.changes.map((c) => el("tr", {},
+        el("td", {}, c.label), el("td", {}, showField(c.field, c.current_value)), el("td", {}, showField(c.field, c.proposed_value)),
+        el("td", {}, el("span", { class: "quote" }, c.evidence_quote), c.paragraph ? ` (¶${c.paragraph})` : ""),
+        el("td", {}, el("span", { class: `status-badge ${c.status}` }, c.status), el("div", { class: "muted" }, c.reason))))))),
+    x.not_mentioned?.length ? el("div", { class: "muted" }, `Nicht erwähnt: ${x.not_mentioned.join(", ")}`) : null);
+}
+
+function confirmationCard(c) {
+  return el("div", { class: "card" },
+    el("div", { class: "card-head" }, el("h3", {}, "Auswahl bestätigt"), el("span", { class: "status-badge CONFIRMED" }, "CONFIRMED")),
+    el("div", {}, c.selections.map((s) => el("div", {}, `✓ ${s.product_name}: ${fmtEur(s.amount_eur)} – Nachprüfung ${s.assessment_id}`))),
+    el("div", { class: "excl" }, el("b", { style: "color:var(--ok)" }, "R-03P Portfolio: "), c.portfolio_check.detail),
+    el("div", { class: "muted" }, `Berater ${c.advisor_id} · ${new Date(c.confirmed_at).toLocaleString("de-DE")}`));
+}
+
+function showField(field, v) {
+  if (v == null || v === "") return "–";
+  const n = Number(v);
+  if (field === "planned_amount_eur" && !isNaN(n)) return fmtEur(n);
+  if (field === "sustainability_min_share_pct" && !isNaN(n)) return `${fmtNum(n, 0)} %`;
+  if (field === "horizon_years") return `${v} J.`;
+  return show(v);
+}
+function show(v) {
+  if (v == null) return "–";
+  if (Array.isArray(v)) return v.join(", ");
+  if (typeof v === "object") return Object.entries(v).map(([k, x]) => `${k}: ${x === true ? "ja" : x === false ? "nein" : x}`).join(", ");
+  return String(v);
+}
+
+// ------------------------------------------------------------------ Profil
+
+function renderProfile(client, p, v, flash) {
+  S.client = client || S.client;
+  S.profile = p;
+  S.validation = v;
+  const pref = p.sustainability_pref;
+  const card = $("#profileCard");
+  const known = Object.entries(p.knowledge || {}).filter(([, hasKnowledge]) => hasKnowledge);
+  const confirmed = p.confirmed_at ? new Date(p.confirmed_at).toLocaleDateString("de-DE") : "–";
+  card.replaceChildren(...[
+    el("div", { class: "who" }, el("b", {}, S.client?.label || `Kunde ${p.client_id}`),
+      el("button", { id: "editProfileBtn", class: "btn small", disabled: S.running || Boolean(S.pending), onclick: openProfileEditor }, "Bearbeiten")),
+    profileIssues(v),
+    el("dl", { class: "facts" },
+      el("dt", {}, "Risikoklasse"), el("dd", {}, p.risk_class ?? "–"),
+      el("dt", {}, "Anlagehorizont"), el("dd", {}, p.horizon_years != null ? `${p.horizon_years} Jahre` : "–"),
+      el("dt", {}, "Verlusttragfähigkeit"), el("dd", {}, fmtEur(p.loss_capacity_eur)),
+      el("dt", {}, "Nachhaltigkeit"), el("dd", {}, pref?.has_preference ? `mind. ${pref.min_share_pct} % nachhaltig` : "keine Präferenz")),
+    el("div", { class: "facts-group", title: RULE_HINT["R-05"] }, "Abgleich mit dem Zielmarkt (R-04, R-05)"),
+    el("dl", { class: "facts" },
+      el("dt", {}, "Kundengattung"), el("dd", {}, p.client_category ?? "–"),
+      el("dt", {}, "Kenntnisstufe"), el("dd", {}, p.knowledge_level ?? "–"),
+      el("dt", {}, "Anlageziele"), el("dd", {}, (p.objectives || []).join(", ") || "–"),
+      el("dt", {}, "Kenntnisse"), el("dd", {}, known.length
+        ? el("div", { class: "kchips" }, known.map(([key]) => el("span", { class: "kchip" }, key))) : "–")),
+    el("div", { class: "profile-meta" }, `Profil v${p.version} · bestätigt am ${confirmed} · ${p.source === "CRM" ? "aus dem CRM" : "vom Berater"}`),
+  ].filter(Boolean));
+  if (flash) { card.classList.remove("flash"); void card.offsetWidth; card.classList.add("flash"); }
+  renderChecklist();
+}
+
+// Validierungsbefunde (V-01…V-04) direkt am Profil: Der Berater sieht vor der ersten Frage, was zu klären ist.
+function profileIssues(v) {
+  const issues = (v?.findings || []).filter((f) => f.severity !== "OK");
+  if (!issues.length) return null;
+  const blocking = issues.some((f) => f.severity === "ERROR");
+  return el("div", { class: `profile-issues ${blocking ? "error" : "warn"}`, role: "status" },
+    el("b", {}, blocking ? "Vor Prüfung und Empfehlung klären" : "Hinweis zum Profil"),
+    el("ul", {}, issues.map((f) => el("li", {}, el("span", { class: "rid" }, f.check_id), ` ${f.name}: ${f.message}`))),
+    el("button", { type: "button", class: "btn small profile-action", disabled: !canSend(), onclick: openProfileEditor },
+      "Mit Kunde prüfen …"));
+}
+
+function renderChecklist() {
+  const { profile, validation, values } = S;
+  if (!profile || !validation || S.replaying) return;
+  const pending = S.pending?.kind;
+  const valid = validation.status !== "INVALID";
+  const assessments = Object.values(values.assessments || {}).filter((a) => a.profile_version === profile.version);
+  const recommendation = values.recommendation?.profile_version === profile.version ? values.recommendation : null;
+  const standalone = values.standalone_assessment?.assessment?.profile_version === profile.version ? values.standalone_assessment : null;
+  const rows = [
+    ["profile", "Profilprüfung", valid && pending !== "confirm_profile",
+      pending === "confirm_profile" ? "Profiländerungen offen" : valid ? "Gültig" : "Klärung nötig"],
+    ["assessment", "Geeignetheit", valid && (assessments.length > 0 || Boolean(standalone)),
+      valid && (assessments.length || standalone) ? `${assessments.length || 1} geprüft` : "Offen"],
+    ["recommendation", "Empfehlung", valid && Boolean(recommendation?.has_explanation),
+      valid && recommendation?.has_explanation ? recommendation.candidates.length ? "Erstellt" : "Keine passenden Produkte" : "Offen",
+      valid && Boolean(recommendation?.has_explanation) && !recommendation.candidates.length],
+    ["confirmation", "Beraterbestätigung", valid && (recommendation?.status === "CONFIRMED" || Boolean(standalone?.review)),
+      pending === "confirm_selection" ? "Auswahl offen" : pending === "confirm_assessment" ? "Prüfung offen" :
+        standalone?.review ? "Prüfung bestätigt" : valid && recommendation?.status === "CONFIRMED" ? "Auswahl bestätigt" : "Offen"],
+  ];
+  const active = new Set(S.activeSteps.values());
+  // warn: Schritt abgeschlossen, Ergebnis verlangt aber Aufmerksamkeit (z. B. kein geeignetes Produkt)
+  $("#checklist").replaceChildren(...rows.map(([stage, label, done, text, warn = false]) => {
+    const state = active.has(stage) ? "active" : done && warn ? "warn" : done ? "done" : "pending";
+    return el("li", { "data-stage": stage, "data-state": state }, el("span", {}, label),
+      el("span", { class: `check-status ${state}` }, el("span", { class: "check-icon", "aria-hidden": "true" },
+        { done: "✓", warn: "!", pending: "○", active: "" }[state]), state === "active" ? "Läuft" : text));
+  }));
+  renderSuggestions();
+}
+
+// ------------------------------------------------------------------ Vorschläge je Beratungsstand
+
+// Klick sendet die Frage (text), füllt das Eingabefeld (fill) oder öffnet einen Dialog (action).
+function suggestions() {
+  if (!S.session || !S.profile) return [];
+  const version = S.profile.version;
+  const v = S.values || {};
+  const rec = v.recommendation?.profile_version === version ? v.recommendation : null;
+  const assessed = Object.values(v.assessments || {}).filter((a) => a.profile_version === version);
+  const single = v.standalone_assessment?.assessment?.profile_version === version ? v.standalone_assessment.assessment : null;
+  const riskQuestion = { text: `Was bedeutet Risikoklasse ${S.profile.risk_class || "C"}?` };
+  if (S.validation?.status === "INVALID") {
+    return [{ label: "Kundenprofil prüfen …", action: openProfileEditor }, { text: RULES_PROMPT }, riskQuestion];
+  }
+  if (rec?.candidates.length && rec.status !== "CONFIRMED") {
+    const [first, second] = rec.candidates;
+    const unsuitable = assessed.find((a) => a.status === "NOT_SUITABLE");
+    return [
+      second ? { text: `Vergleiche ${first.product_name} und ${second.product_name}.` } : { text: `Warum ist ${first.product_name} geeignet?` },
+      unsuitable ? { text: `Warum ist ${unsuitable.product_name} nicht geeignet?` } : null,
+      { label: "Auswahl erfassen …", fill: selectionDraft(rec) },
+      { text: RULES_PROMPT },
+    ].filter(Boolean);
+  }
+  if (single) {
+    const why = { SUITABLE: `Warum ist ${single.product_name} geeignet?`, NOT_SUITABLE: `Warum ist ${single.product_name} nicht geeignet?`,
+      REVIEW_REQUIRED: `Warum muss ${single.product_name} manuell geprüft werden?` }[single.status];
+    return [{ text: why }, { text: RECOMMEND_PROMPT }, { text: RULES_PROMPT }];
+  }
+  return [{ text: RECOMMEND_PROMPT }, { text: RULES_PROMPT }, { text: "Prüfe die Geeignetheit von Aktien-ETF." }, riskQuestion];
+}
+
+// Beträge trägt der Berater selbst ein; der Vorschlag teilt nur den Planbetrag als Platzhalter auf.
+function selectionDraft(rec) {
+  const picks = rec.candidates.slice(0, 2);
+  const plan = Number(S.session?.planned_amount_eur) || 0;
+  const share = plan ? Math.floor(plan / picks.length / 1000) * 1000 : 0;
+  return picks.map((c) => `${share ? share.toLocaleString("de-DE") : "…"} € in ${c.product_name}`).join(", ");
+}
+
+let suggestionKey = "";
+function renderSuggestions() {
+  const items = suggestions();
+  const key = JSON.stringify(items.map((i) => i.text || i.label));
+  if (key !== suggestionKey) {
+    suggestionKey = key;
+    $("#quick").replaceChildren(...items.map((item) => el("button", {
+      type: "button", class: item.text ? null : "aside", title: item.fill ? "Text ins Eingabefeld übernehmen und Beträge anpassen" : null,
+      onclick: () => {
+        if (item.action) return item.action();
+        if (item.text) return send(item.text);
+        const input = $("#chatInput");
+        input.value = item.fill;
+        input.focus();
+        input.setSelectionRange(0, item.fill.indexOf(" €"));
+      },
+    }, item.text || item.label)));
+  }
+  updateControls();
+}
+
+// ------------------------------------------------------------------ HITL
+
+function closeModal() { $("#modal").classList.add("hidden"); $("#modalCard").replaceChildren(); }
+
+function setPending(interrupt) {
+  S.pending = interrupt;
+  $("#pendingBtn").classList.toggle("hidden", !interrupt);
+  markHitl();
+  updateControls();
+  renderChecklist();
+}
+
+let profileOptionsRequest = null;
+function profileOptions() {  // Vokabular aus dem Core: dieselben Werte, gegen die R-04/R-05 prüfen
+  profileOptionsRequest ??= api("/agent/profile/options").catch((e) => { profileOptionsRequest = null; throw e; });
+  return profileOptionsRequest;
+}
+
+async function openProfileEditor() {
+  const sessionId = S.session?.id;
+  const p = S.profile;
+  if (!sessionId || !p || S.running || S.pending) return;
+  const error = el("p", { role: "alert" });
+  const cancel = el("button", { type: "button", class: "btn", onclick: closeModal }, "Schließen");
+  $("#modalCard").replaceChildren(el("h3", {}, "Kundenprofil bearbeiten"), error, cancel);
+  $("#modal").classList.remove("hidden");
+  let conflicts, options;
+  try {
+    [conflicts, options] = await Promise.all([api(`/agent/sessions/${sessionId}/profile/conflicts`), profileOptions()]);
+  } catch (e) {
+    error.textContent = e.message;
+    return;
+  }
+  if (S.session?.id !== sessionId || !error.isConnected) return;
+  const choice = (values, current) => {
+    const select = el("select", {}, ["", ...values].map((key) => el("option", { value: key }, key || "–")));
+    select.value = values.includes(current) ? current : "";
+    return select;
+  };
+  const risk = choice(options.risk_classes, p.risk_class);
+  const horizon = el("input", { type: "number", min: 1, max: 40, value: p.horizon_years });
+  const loss = el("input", { type: "number", min: 0, step: "0.01", value: p.loss_capacity_eur });
+  const minimum = el("input", { type: "number", min: 0, max: 100, step: "0.01", value: p.sustainability_pref?.min_share_pct });
+  const category = choice(options.client_categories, p.client_category);
+  const level = choice(options.knowledge_levels, p.knowledge_level);
+  const objectives = options.objectives.map((key) => [key, el("input", { type: "checkbox", checked: (p.objectives || []).includes(key) })]);
+  const foreign = (p.objectives || []).filter((key) => !options.objectives.includes(key));
+  const recorded = p.knowledge || {};
+  // Nicht erfasste Kategorien bleiben offen (R-04 → Prüfung erforderlich), solange der Berater sie nicht ankreuzt.
+  const knowledge = options.knowledge_categories.map((key) => [key, el("input", { type: "checkbox", checked: recorded[key] === true }), key in recorded]);
+  const reviews = conflicts.map((item) => [item, el("input", { type: "checkbox" })]);
+  const save = el("button", { type: "submit", class: "btn primary" }, "Profil speichern");
+  const checks = (label, items) => el("div", { class: "edit-group", role: "group", "aria-label": label },
+    el("span", { class: "edit-label" }, label),
+    items.map(([key, control, known = true]) => el("label", { class: known ? "check" : "check unknown", title: known ? null : "bisher nicht erfasst" }, control, key)));
+  const form = el("form", {},
+    el("p", { class: "why" }, "Speichern legt eine neue Profilversion an und bestätigt die Angaben mit heutigem Datum (V-02). "
+      + "Die Angaben geben die Situation des Kunden wieder. Sie werden nicht an ein Produkt angepasst."),
+    el("div", { class: "edit-fields" },
+      el("label", {}, "Risikoklasse", risk), el("label", {}, "Anlagehorizont (Jahre)", horizon),
+      el("label", {}, "Verlusttragfähigkeit (€)", loss), el("label", {}, "Nachhaltigkeit (%)", minimum)),
+    el("fieldset", { class: "edit-target" }, el("legend", {}, "Abgleich mit dem Zielmarkt (R-04, R-05)"),
+      el("p", { class: "hint" }, "Den Zielmarkt legt der Emittent je Produkt fest (EMT). Abgeglichen werden diese Angaben des Kunden."),
+      el("div", { class: "edit-fields" }, el("label", {}, "Kundengattung", category), el("label", {}, "Kenntnisstufe", level)),
+      checks("Anlageziele", objectives),
+      foreign.length ? el("p", { class: "hint" }, `Nicht im Zielmarkt-Vokabular, wird beim Speichern entfernt: ${foreign.join(", ")}`) : null,
+      checks("Kenntnisse und Erfahrungen", knowledge)),
+    reviews.length ? el("fieldset", { class: "edit-conflicts" }, el("legend", {}, "Offene Angaben klären"),
+      reviews.map(([item, control]) => el("div", {},
+        item.changes.map((ch) => el("div", {}, el("strong", {}, ch.label), `: ${ch.proposed_value} · „${ch.evidence}“`)),
+        el("label", {}, control, "Mit dem Kunden geklärt. Die gespeicherten Angaben gelten für diese Notiz.")))) : null,
+    error, el("div", { class: "foot" }, cancel, save));
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    error.textContent = "";
+    save.disabled = true;
+    const body = { base_version: p.version, client_category: category.value || null, risk_class: risk.value || null,
+      horizon_years: horizon.value || null, loss_capacity_eur: loss.value || null, sustainability_min_pct: minimum.value || null,
+      objectives: objectives.filter(([, control]) => control.checked).map(([key]) => key),
+      knowledge_level: level.value || null,
+      knowledge: Object.fromEntries(knowledge.filter(([, control, known]) => known || control.checked).map(([key, control]) => [key, control.checked])),
+      reviewed_extractions: reviews.filter(([, control]) => control.checked).map(([item]) => item.id) };
+    try {
+      const updated = await api(`/agent/sessions/${sessionId}/profile`, { method: "PATCH", body: JSON.stringify(body) });
+      if (S.session?.id !== sessionId) return;
+      stateRequest++;
+      closeModal();
+      if (updated.profile.version !== p.version) {
+        // Alte Chattexte bleiben als Verlauf sichtbar, die zugehörigen Ergebnis-Karten werden zurückgezogen.
+        $("#feed").querySelectorAll(".result").forEach((card) => card.remove());
+        S.values = {};
+        addBubble("agent", `Das Kundenprofil wurde aktualisiert (v${updated.profile.version}). `
+          + "Bisherige Prüfungen gelten nicht mehr. Starten Sie bei Bedarf eine neue Eignungsprüfung.");
+      }
+      renderProfile(updated.client, updated.profile, updated.validation, true);
+      refreshAudit().catch(console.warn);
+    } catch (e) {
+      error.textContent = e.message;
+    } finally { save.disabled = false; }
+  });
+  $("#modalCard").replaceChildren(el("h3", {}, "Kundenprofil bearbeiten"), form);
+  risk.focus();
+}
+
+async function openRecord(ref) {
+  const sessionId = S.session?.id;
+  if (!sessionId) return;
+  let content;
+  try {
+    const record = await api(`/agent/sessions/${sessionId}/records/${encodeURIComponent(ref.type)}/${encodeURIComponent(ref.id)}`);
+    content = el("pre", { class: "record-data" }, JSON.stringify(record, null, 2));
+  } catch (e) {
+    content = el("p", { role: "alert" }, e.message);
+  }
+  if (sessionId !== S.session?.id || !$("#modal").classList.contains("hidden")) return;
+  const close = el("button", { class: "btn", onclick: closeModal }, "Schließen");
+  $("#modalCard").replaceChildren(el("h3", {}, ref.id), content, close);
+  $("#modal").classList.remove("hidden");
+  close.focus();
+}
+
+function showInterrupt(d) {
+  if (d.kind === "confirm_selection") openSelectionModal(d);
+  if (d.kind === "confirm_profile") openProfileModal(d);
+  if (d.kind === "confirm_assessment") {
+    const submit = (decision) => {
+      closeModal(); addBubble("advisor", decisionText(d.kind, decision));
+      stream(`/agent/sessions/${S.session.id}/resume`, { decision, interrupt_id: d.interrupt_id });
+    };
+    $("#modalCard").replaceChildren(el("h3", {}, "Prüfergebnis bestätigen"),
+      el("p", {}, `${d.product_name}: ${STATUS_DE[d.status]}. Die Bestätigung dokumentiert die Prüfung.`),
+      el("div", { class: "foot" }, el("button", { class: "btn", onclick: closeModal }, "Später"),
+        el("button", { class: "btn", onclick: () => submit("CANCEL") }, "Ohne Bestätigung beenden"),
+        el("button", { class: "btn primary", onclick: () => submit("APPROVE") }, "Bestätigen")));
+    $("#modal").classList.remove("hidden");
+  }
+}
+
+function openSelectionModal(d) {
+  const rows = d.selections.map((s) => ({ ...s, input: el("input", { type: "number", step: "1000", value: s.amount_eur }) }));
+  const sum = el("b", {});
+  const budgetWarning = el("div", { class: "warnbox hidden", role: "status" });
+  const updateSum = () => {
+    const total = rows.reduce((a, row) => a + Number(row.input.value || 0), 0);
+    sum.textContent = fmtEur(total);
+    const plan = d.checks.planned_amount_eur;
+    budgetWarning.classList.toggle("hidden", plan == null || total <= plan);
+    budgetWarning.textContent = `Die Auswahl übersteigt den Planbetrag um ${fmtEur(total - plan)}. Die Portfolioprüfung folgt nach der Bestätigung.`;
+  };
+  rows.forEach((r) => r.input.addEventListener("input", updateSum)); updateSum();
+  const submit = (decision) => {
+    const edited = rows.some((r) => Number(r.input.value) !== Number(r.amount_eur));
+    const body = decision === "REJECT" ? { decision } : edited
+      ? { decision: "EDIT", selections: rows.map((r) => ({ product_id: r.product_id, amount_eur: Number(r.input.value) })) }
+      : { decision: "APPROVE" };
+    closeModal(); addBubble("advisor", decisionText(d.kind, body.decision));
+    stream(`/agent/sessions/${S.session.id}/resume`, { ...body, interrupt_id: d.interrupt_id });
+  };
+  $("#modalCard").replaceChildren(
+    el("h3", {}, "Auswahl bestätigen", el("span", { class: "badge-hitl" }, "Human-in-the-Loop")),
+    el("div", { class: "why" }, "Nach der Bestätigung prüft F02 jede Position erneut mit dem konkreten Betrag und zusätzlich das Portfolio (R-03P)."),
+    el("table", { class: "changes" }, el("thead", {}, el("tr", {}, el("th", {}, "Produkt"), el("th", {}, "Betrag (€)"))),
+      el("tbody", {}, rows.map((r) => el("tr", {}, el("td", {}, r.name), el("td", {}, r.input))))),
+    budgetWarning,
+    el("div", { class: "foot" },
+      el("div", { class: "muted" }, "Summe ", sum, ` · Planbetrag ${fmtEur(d.checks.planned_amount_eur)}`),
+      el("div", {}, el("button", { class: "btn", onclick: closeModal }, "Später"), " ",
+        el("button", { class: "btn danger", onclick: () => submit("REJECT") }, "Verwerfen"), " ",
+        el("button", { class: "btn primary", onclick: () => submit("APPROVE") }, "Bestätigen"))));
+  $("#modal").classList.remove("hidden");
+}
+
+function openProfileModal(d) {
+  const pending = new Set(d.pending);
+  const controls = {};
+  const body = d.changes.map((c) => {
+    let decisionCell;
+    if (pending.has(c.change_id)) {
+      const name = `dec-${c.change_id}`;
+      const value = el("input", { type: "text", placeholder: "neuer Wert (bei Ändern)" });
+      const comment = el("input", { type: "text", placeholder: "Begründung / Kundenaussage" });
+      const radios = [["ACCEPT", "Übernehmen"], ["REJECT", "Ablehnen"], ["EDIT", "Ändern"]].map(([v, l]) =>
+        el("label", {}, el("input", { type: "radio", name, value: v, onchange: validate }), ` ${l}`));
+      controls[c.change_id] = { name, value, comment };
+      decisionCell = el("div", { class: "decision" }, el("div", { class: "opts" }, radios), value, comment);
+    } else {
+      decisionCell = el("span", { class: "muted" }, c.status === "CONFIRMS" ? "bestätigt – keine Entscheidung nötig" : "verworfen (nicht belegt/lesbar)");
+    }
+    return el("tr", {},
+      el("td", {}, el("b", {}, c.label)), el("td", {}, showField(c.field, c.current_value)), el("td", {}, showField(c.field, c.proposed_value)),
+      el("td", {}, el("span", { class: "quote" }, c.evidence_quote), c.paragraph ? ` (¶${c.paragraph})` : "", el("div", { class: "muted" }, c.reason)),
+      el("td", {}, el("span", { class: `status-badge ${c.status}` }, c.status)),
+      el("td", {}, decisionCell));
+  });
+  const ok = el("button", { class: "btn primary", onclick: () => submit("APPROVE") }, `Profil v${d.base_version + 1} anlegen`);
+  function validate() {
+    ok.disabled = Object.values(controls).some((c) => !document.querySelector(`input[name="${c.name}"]:checked`));
+  }
+  function submit(decision) {
+    const decisions = Object.entries(controls).map(([id, c]) => ({
+      change_id: id, action: document.querySelector(`input[name="${c.name}"]:checked`)?.value,
+      value: c.value.value || null, comment: c.comment.value || null }));
+    closeModal(); addBubble("advisor", decisionText(d.kind, decision));
+    stream(`/agent/sessions/${S.session.id}/resume`, { decision, decisions, interrupt_id: d.interrupt_id });
+  }
+  $("#modalCard").replaceChildren(
+    el("h3", {}, "Profiländerungen bestätigen", el("span", { class: "badge-hitl" }, "Human-in-the-Loop")),
+    el("div", { class: "why" }, "Das LLM hat nur Vorschläge mit Zitat geliefert; Abgleich und Status sind regelbasiert. Widersprüche (CONFLICT) müssen mit dem Kunden geklärt und entschieden werden."),
+    el("table", { class: "changes" }, el("thead", {}, el("tr", {}, ["Feld", "Profil", "Notiz", "Beleg", "Status", "Entscheidung"].map((h) => el("th", {}, h)))), el("tbody", {}, body)),
+    el("div", { class: "foot" }, el("button", { class: "btn", onclick: closeModal }, "Später"),
+      el("button", { class: "btn danger", onclick: () => submit("CANCEL") }, "Abbrechen"), ok));
+  validate();
+  $("#modal").classList.remove("hidden");
+}
+
+// ------------------------------------------------------------------ Graph / Trace
+
+function updateProgress(step, state) {
+  const phase = PROGRESS_PHASE[step.node];
+  if (!phase) return;
+  S.progressSteps.set(step.step_id, { phase, state });
+  renderProgress();
+}
+
+function renderProgress() {
+  const phases = new Map();
+  for (const { phase, state } of S.progressSteps.values()) {
+    if (!phases.has(phase) || PROGRESS_PRIORITY[state] > PROGRESS_PRIORITY[phases.get(phase)]) phases.set(phase, state);
+  }
+  $("#progressEmpty").hidden = phases.size > 0;
+  $("#progressList").replaceChildren(...Array.from(phases, ([label, state]) =>
+    el("li", { "data-state": state }, el("span", { class: "progress-dot", "aria-hidden": "true" }),
+      el("span", {}, label), el("span", { class: "progress-status" }, PROGRESS_STATUS[state]))));
+}
+
+async function refreshAudit() {
+  if (!S.session) return;
+  const sessionId = S.session.id;
+  const navigation = S.navigation;
+  const res = await api(`/agent/audit?session_id=${encodeURIComponent(sessionId)}`);
+  if (navigation !== S.navigation || sessionId !== S.session?.id) return;
+  const v = res.verify, cs = $("#chainStatus");
+  cs.className = v.valid ? "ok" : "bad";
+  cs.textContent = v.valid ? `✓ Hash-Kette gültig · ${res.events.length} in dieser Sitzung` : `✗ Kette gebrochen bei #${v.broken_at_seq}`;
+  $("#auditList").replaceChildren(...res.events.slice().reverse().map((e) => el("li", {},
+    el("div", { class: "row1" }, el("span", { class: "seq" }, `#${e.seq}`), el("span", { class: "type" }, e.body.event_type), el("span", { class: "actor" }, `${e.body.actor} · ${new Date(e.body.occurred_at).toLocaleTimeString("de-DE")}`)),
+    el("div", { class: "hash" }, `${e.hash.slice(0, 16)}… ← ${e.prev_hash.slice(0, 12)}…`),
+    el("details", {}, el("summary", {}, "Payload"), el("pre", {}, JSON.stringify(e.body.payload, null, 1))))));
+}
+
+// ------------------------------------------------------------------ Architektur (Folie 7) mit Live-Status
+
+const SYSTEM_STATUS = { active: "aktiv", demo: "Demo-Daten", prepared: "vorbereitet", planned: "geplant", off: "aus", warn: "prüfen" };
+
+let systemRequest = 0;
+async function renderSystem() {
+  const box = $("#systemBox");
+  const request = ++systemRequest;
+  let sys;
+  try {
+    sys = await api("/agent/system");
+  } catch (e) {
+    if (request === systemRequest) box.replaceChildren(el("p", { class: "warnbox" }, `Architekturansicht nicht verfügbar: ${e.message}`));
+    return;
+  }
+  if (request !== systemRequest) return;
+  const pill = (status) => el("span", { class: `sys-pill s-${status}` }, SYSTEM_STATUS[status] || status);
+  box.replaceChildren(
+    el("div", { class: "sys-legend" }, Object.keys(SYSTEM_STATUS).map(pill)),
+    ...sys.layers.map((layer) => el("section", { class: `sys-layer l-${layer.id}` },
+      el("header", {}, el("b", {}, layer.title), el("span", {}, layer.subtitle)),
+      el("ul", {}, layer.items.map((item) => el("li", { class: `s-${item.status}` },
+        pill(item.status), el("div", {}, el("b", {}, item.name), el("span", { class: "sys-detail" }, item.detail))))))),
+    el("section", { class: "sys-block" }, el("h4", {}, "Externe Daten: so laufen sie ein"),
+      el("ol", {}, sys.data_flow.map((line) => el("li", {}, line)))),
+    el("section", { class: "sys-block" }, el("h4", {}, "Lese-Tools im MCP-Format (tools/list)"),
+      el("p", { class: "hint" }, "Heute nutzt sie der Q&A-Agent per API Tool Calling. Ein MCP-Server könnte dieselben Schemas anbieten."),
+      el("ul", { class: "sys-tools" }, sys.tools.map((tool) => el("li", {}, el("details", {},
+        el("summary", {}, el("code", {}, tool.name), ` · ${tool.source}`),
+        el("p", {}, tool.description),
+        el("pre", {}, JSON.stringify({ name: tool.name, inputSchema: tool.inputSchema, annotations: tool.annotations }, null, 1))))))),
+    el("section", { class: "sys-block" }, el("h4", {}, "KI-Aufgaben mit versioniertem Prompt (Skills)"),
+      el("p", { class: "hint" }, "Prompt, Modell, Ausgabeformat und Absicherung sind ein Paket. Später lassen sie sich als Agent Skills bündeln."),
+      el("ul", { class: "sys-skills" }, sys.skills.map((skill) => el("li", {},
+        el("div", {}, el("b", {}, skill.purpose), el("code", {}, skill.prompt), el("span", { class: "muted" }, `${skill.model} · ${skill.effort}`)),
+        el("div", { class: "sys-detail" }, `${skill.output} · ${skill.guard}`))))));
+}
+
+function showBanner(text) {
+  const banner = $("#appBanner");
+  banner.textContent = text;
+  banner.hidden = false;
+}
+
+function renderState(s) {
+  S.session = s.session;
+  S.values = s.values;
+  S.recoverable = s.recoverable;
+  setPending(s.interrupts[0] || null);
+  if (S.profile?.version !== s.profile.version || S.validation?.status !== s.validation.status) {
+    renderProfile(s.client, s.profile, s.validation, true);
+  }
+  renderChecklist();
+  renderRecover(s);
+  $("#stateBox").textContent = JSON.stringify({ next: s.next, interrupts: s.interrupts, values: s.values }, null, 2);
+}
+
+let stateRequest = 0;
+async function refreshState(recoverInterrupt = false) {
+  const sessionId = S.session?.id;
+  if (!sessionId) return;
+  const request = ++stateRequest;
+  const s = await api(`/agent/sessions/${sessionId}`);
+  if (request !== stateRequest || sessionId !== S.session?.id) return;
+  renderState(s);
+  if (recoverInterrupt && s.interrupts.length) {
+    $("#runState").textContent = "wartet auf Bestätigung";
+    showInterrupt(s.interrupts[0]);
+  }
+}
+
+// ------------------------------------------------------------------ Aktionen
+
+function setRunning(on) {
+  S.running = on;
+  updateControls();
+  renderRecover(S);
+  if (!on && $("#runState").textContent === "läuft …") $("#runState").textContent = "";
+}
+
+function updateControls() {
+  const blocked = !canSend();
+  document.querySelectorAll("#sendBtn, #attachBtn, #quick button, .clarify button, .profile-action").forEach((b) => { b.disabled = blocked; });
+  // Tippen bleibt während eines Laufs möglich; ohne Sitzung nicht – ein Entwurf ginge beim Laden verloren.
+  $("#chatInput").disabled = S.creating || !S.session;
+  $("#clientSelect").disabled = S.creating;
+  $("#amountInput").disabled = S.creating;
+  $("#newSessionBtn").disabled = S.creating;
+  if ($(".assessment-review-button")) $(".assessment-review-button").disabled = S.running || S.pending?.kind !== "confirm_assessment";
+  if ($("#editProfileBtn")) $("#editProfileBtn").disabled = blocked;
+  $("#pendingBtn").disabled = S.running;
+}
+
+const sessionKey = (clientId) => `advisory.session.${clientId}`;
+const GREETING = "Wie kann ich bei dieser Beratung helfen?";
+
+function clearSession() {
+  stateRequest++;
+  S.streamController?.abort();
+  S.streamController = null;
+  closeModal();
+  S.session = null;
+  S.client = null;
+  S.profile = null;
+  S.validation = null;
+  S.run = null;
+  S.followedRun = null;
+  S.lastInterrupt = null;
+  S.values = {};
+  S.recoverable = false;
+  S.activeSteps.clear();
+  S.progressSteps.clear();
+  setPending(null);
+  setRunning(false);
+  $("#sessionId").textContent = "";
+  $("#runState").textContent = "";
+  $("#feed").replaceChildren();
+  $("#auditList").replaceChildren();
+  $("#chainStatus").textContent = "";
+  $("#stateBox").textContent = "Noch kein Checkpoint.";
+  $("#steps").replaceChildren();
+  $("#technicalDetails").open = false;
+  Flow.reset();
+  $("#profileCard").replaceChildren(el("div", { class: "muted" }, "Keine Sitzung"));
+  $("#checklist").replaceChildren(el("li", { class: "muted" }, "Keine Sitzung"));
+  renderSuggestions();
+  renderProgress();
+}
+
+function showSession(res) {
+  clearSession();
+  const { id, client_id, planned_amount_eur } = res.session;
+  S.session = res.session;
+  $("#amountInput").value = planned_amount_eur ?? "";
+  $("#sessionId").textContent = id;
+  renderProfile(res.client, res.profile, res.validation, true);
+  localStorage.setItem(sessionKey(client_id), id);
+  updateControls();
+  refreshSessions().catch(console.warn);
+}
+
+// ------------------------------------------------------------------ Sitzungsverlauf je Kunde
+
+const INTENT_SHORT = { RECOMMEND: "Empfehlung", SELECT: "Auswahl", ASSESS: "Einzelprüfung", QUESTION: "Rückfrage",
+  EXTRACT_PROFILE: "Notiz", OUT_OF_SCOPE: "Klärung" };
+
+function fmtWhen(iso) {
+  const d = new Date(iso);
+  const time = d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+  return d.toDateString() === new Date().toDateString() ? `Heute ${time}`
+    : `${d.toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit" })} ${time}`;
+}
+
+let sessionsRequest = 0;
+async function refreshSessions() {
+  const clientId = S.session?.client_id;
+  if (!clientId) return;
+  const request = ++sessionsRequest;
+  let list;
+  try {
+    list = await api(`/agent/clients/${encodeURIComponent(clientId)}/sessions`);
+  } catch (e) {
+    if (request === sessionsRequest) {
+      $("#sessionList").replaceChildren(el("li", { class: "muted" }, `Sitzungsliste nicht verfügbar (${e.message}).`));
+    }
+    throw e;
+  }
+  if (request !== sessionsRequest || clientId !== S.session?.client_id) return;
+  $("#sessionCount").textContent = String(list.length);
+  $("#sessionList").replaceChildren(...list.map((s) => {
+    const current = s.id === S.session?.id;
+    const intents = (s.intents || []).map((i) => INTENT_SHORT[i] || i).filter((x, i, all) => x !== all[i - 1]);
+    const open = s.last_status === "INTERRUPTED" ? "Bestätigung offen" : s.last_status === "FAILED" ? "unterbrochen" : null;
+    return el("li", {}, el("button", { type: "button", class: `session-item${current ? " current" : ""}`,
+      "aria-current": current ? "true" : null, title: s.id, onclick: () => switchSession(s.id) },
+    el("span", { class: "s-row" }, el("span", {}, fmtWhen(s.started_at)),
+      el("span", {}, s.planned_amount_eur == null ? "ohne Betrag" : fmtEur(s.planned_amount_eur))),
+    el("span", { class: "s-title" }, s.title || "Noch keine Anfrage"),
+    el("span", { class: "s-meta" }, [`${s.turns} ${s.turns === 1 ? "Turn" : "Turns"}`, intents.join(" → "), open].filter(Boolean).join(" · "))));
+  }));
+}
+
+async function switchSession(id) {
+  const clientId = S.session?.client_id;
+  if (!clientId || S.creating || id === S.session?.id) return;
+  await openSession(async () => {
+    if (!await restoreSession(id, clientId)) throw new Error("Sitzung nicht gefunden");
+  });
+}
+
+async function openSession(load) {
+  if (S.creating) return;
+  S.creating = true;
+  S.navigation++;
+  clearSession();
+  try {
+    await load();
+  } catch (e) {
+    addBubble("error", `Sitzung konnte nicht geöffnet werden: ${e.message}`);
+  } finally {
+    S.creating = false;
+    updateControls();
+  }
+}
+
+async function createSession(clientId, amount) {
+  const res = await api("/agent/sessions", { method: "POST",
+    body: JSON.stringify({ client_id: clientId, planned_amount_eur: amount }) });
+  showSession(res);
+  addBubble("agent", GREETING);
+  refreshAudit().catch(console.warn);
+}
+
+async function newSession() {
+  const clientId = $("#clientSelect").value;
+  const amountInput = $("#amountInput");
+  if (!clientId || !amountInput.reportValidity()) return;
+  const amount = amountInput.value === "" ? null : amountInput.valueAsNumber;
+  await openSession(() => createSession(clientId, amount));
+  if (S.session) $("#chatInput").focus();
+}
+
+async function openCustomer() {
+  const clientId = $("#clientSelect").value;
+  if (!clientId || S.creating) return;
+  localStorage.setItem("advisory.client", clientId);
+  $("#chatInput").value = "";  // kein Entwurf zum nächsten Kunden mitnehmen
+  $("#sessionList").replaceChildren();
+  $("#sessionCount").textContent = "";
+  // Das Erstgespräch aus dem Seed für 1024 hat einen eigenen Startbetrag.
+  const initialAmount = clientId === "1024" ? 50000 : null;
+  $("#amountInput").value = initialAmount ?? "";
+  await openSession(async () => {
+    const id = localStorage.getItem(sessionKey(clientId));
+    if (id && await restoreSession(id, clientId)) return;
+    localStorage.removeItem(sessionKey(clientId));
+    await createSession(clientId, initialAmount);
+  });
+}
+
+async function restoreSession(id, clientId) {
+  const navigation = S.navigation;
+  let runs, res;
+  try {
+    runs = await api(`/agent/sessions/${encodeURIComponent(id)}/transcript`);
+    // Ergebniskarten aus dem Checkpoint braucht nur eine ältere Sitzung ohne gespeicherten Verlauf
+    res = await api(`/agent/sessions/${encodeURIComponent(id)}${runs.length ? "" : "?include_results=true"}`);
+  } catch (e) {
+    if (e.status === 404) return false;
+    throw e;
+  }
+  if (navigation !== S.navigation || res.session.client_id !== clientId || (S.session && S.session.id !== id)) return false;
+  showSession(res);
+  addBubble("agent", GREETING);
+  const active = res.run?.active ? res.run.run_id : null;
+  if (runs.length) replay(runs.filter((run) => run.run_id !== active));
+  else await restoreLegacy(res, id);
+  if (navigation !== S.navigation || S.session?.id !== id) return false;
+  renderState(res);
+  refreshAudit().catch(console.warn);
+  $("#runState").textContent = res.interrupts.length ? "wartet auf Bestätigung" : "";
+  if (active) {
+    followActiveRun(res.run);
+  } else if (res.interrupts.length && res.interrupts[0].kind !== "confirm_assessment") {
+    showInterrupt(res.interrupts[0]);
+  }
+  return true;
+}
+
+// Gespeicherter Verlauf (agent.transcript): dieselben Handler wie live, in Entstehungsreihenfolge – Chat, Karten,
+// Schrittliste und LangGraph-Pfad je Turn. Ein Lauf ohne Abschluss (Prozess beendet) wird als abgebrochen markiert.
+function replay(runs) {
+  S.replaying = true;
+  const ctx = { restore: true, echo: true };
+  try {
+    for (const run of runs) {
+      for (const { event, data } of run.events) handle(event, data, ctx);
+      if (!run.events.some((e) => e.event === "run_completed")) handle("run_completed", { run_id: run.run_id, status: "FAILED" }, ctx);
+    }
+  } finally {
+    S.replaying = false;
+    S.activeSteps.clear();
+    renderChecklist();
+  }
+}
+
+async function restoreLegacy(res, id) {
+  // Sitzungen von vor dem Gesprächsverlauf: Nachrichten, dann Ergebnisse, Schritte aus der Audit-Kette
+  for (const m of res.messages) addBubble(m.role, m.text);
+  const cards = res.results || {};
+  if (cards.extraction) addCard(extractionCard(cards.extraction));
+  if (cards.assessment_set) addCard(matrixCard(cards.assessment_set));
+  if (cards.recommendation) addCard(recommendationCard(cards.recommendation));
+  if (cards.explanation) explanationCard(cards.explanation);
+  if (cards.confirmation) addCard(confirmationCard(cards.confirmation));
+  if (cards.standalone_assessment) renderAssessmentCard(cards.standalone_assessment);
+  await restoreTrace(id).catch(() => {
+    if (S.session?.id === id) $("#steps").append(el("li", {}, "Prozessverlauf konnte nicht geladen werden."));
+  });
+}
+
+async function restoreTrace(id) {
+  const navigation = S.navigation;
+  const events = await api(`/agent/sessions/${encodeURIComponent(id)}/events`);
+  if (navigation !== S.navigation || S.session?.id !== id) return;
+  S.replaying = true;
+  try {
+    for (const { body, seq } of events) {
+      if (!["AGENT_RUN_COMPLETED", "AGENT_RUN_FAILED"].includes(body.event_type)) continue;
+      const run = body.payload;
+      if (!Array.isArray(run.steps)) continue;
+      handle("run_started", run, { restore: true });
+      for (const entry of run.steps) handle(entry.event, entry.data, { restore: true });
+      handle("run_completed", { ...run, audit_seq: seq }, { restore: true });
+    }
+  } finally {
+    S.replaying = false;
+    renderChecklist();
+  }
+}
+
+const canSend = () => Boolean(S.session) && !S.creating && !S.running && !S.pending && !S.recoverable;
+
+function send(text) {
+  if (!canSend()) return false;
+  addBubble("advisor", text);
+  stream(`/agent/sessions/${S.session.id}/messages`, { text });
+  return true;
+}
+
+// F01: Gesprächsnotiz als Anhang (PPT S. 6, Büroklammer im Eingabefeld) → Extraktion → Bestätigung je Änderung
+const MAX_NOTE = 20000;
+const SAMPLE_NOTES = { 1024: "/static/demo/kunde-1024-2026-12-08.md" };
+
+function sendNote(text) {
+  if (!canSend()) return false;
+  noteBubble({ chars: text.length, preview: text.slice(0, 280) });
+  stream(`/agent/sessions/${S.session.id}/messages`, { text: "", attachment: { type: "note", text } });
+  return true;
+}
+
+function openNoteModal() {
+  if (!canSend()) return;
+  const area = el("textarea", { rows: 12, maxlength: MAX_NOTE, "aria-label": "Text der Notiz", placeholder: "Notiz aus dem Kundengespräch einfügen …" });
+  const count = el("span", { class: "muted" });
+  const ok = el("button", { type: "submit", class: "btn primary" }, "Notiz auswerten");
+  const update = () => {
+    count.textContent = `${area.value.length.toLocaleString("de-DE")} / ${MAX_NOTE.toLocaleString("de-DE")} Zeichen`;
+    ok.disabled = !area.value.trim();
+  };
+  area.addEventListener("input", update);
+  const sampleUrl = SAMPLE_NOTES[S.session.client_id];
+  const sample = sampleUrl ? el("button", { type: "button", class: "btn small", onclick: async () => {
+    const r = await fetch(sampleUrl).catch(() => null);
+    if (!r?.ok) return;
+    area.value = await r.text();
+    update();
+    area.focus();
+  } }, "Beispielnotiz laden") : null;
+  const form = el("form", { class: "note-form" }, area,
+    el("div", { class: "foot" }, el("div", { class: "note-tools" }, sample, count),
+      el("div", {}, el("button", { type: "button", class: "btn", onclick: closeModal }, "Abbrechen"), " ", ok)));
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const text = area.value.trim();
+    if (!text) return;
+    closeModal();
+    sendNote(text);
+  });
+  $("#modalCard").replaceChildren(
+    el("h3", {}, "Gesprächsnotiz auswerten (F01)", el("span", { class: "badge-llm" }, "LLM · Structured Output")),
+    el("div", { class: "why" }, "Das LLM schlägt nur Profilwerte mit wörtlichem Beleg aus der Notiz vor. Abgleich mit dem Profil, "
+      + "Status (bestätigt, Änderung, Widerspruch) und die neue Profilversion sind regelbasiert – jede Änderung entscheiden Sie."),
+    form);
+  update();
+  $("#modal").classList.remove("hidden");
+  area.focus();
+}
+
+function clarify(option) {
+  if (option === "Empfehlung") send(RECOMMEND_PROMPT);
+  else if (option === "Profil bearbeiten") openProfileEditor();
+  else $("#chatInput").focus();
+}
+
+async function init() {
+  const config = await api("/agent/config").catch(() => null);
+  if (config && config.api !== API_VERSION) {
+    showBanner(`Der laufende Agent-Dienst ist älter als diese Oberfläche (API ${config.api ?? 1}, erwartet ${API_VERSION}). `
+      + "Bitte den Dienst neu starten (make dev) und die Seite neu laden.");
+  }
+  const clients = await api("/agent/clients");
+  const select = $("#clientSelect");
+  select.replaceChildren(...clients.map((c) => el("option", { value: c.client_id }, c.label)));
+  const knownClient = (id) => clients.some((client) => client.client_id === id);
+  let selected = localStorage.getItem("advisory.client");
+  const legacySession = localStorage.getItem("advisory.session");
+  if (legacySession) {
+    try {
+      const { session } = await api(`/agent/sessions/${encodeURIComponent(legacySession)}`);
+      if (knownClient(session.client_id)) {
+        const key = sessionKey(session.client_id);
+        if (!localStorage.getItem(key)) localStorage.setItem(key, session.id);
+        if (!knownClient(selected)) selected = session.client_id;
+      }
+    } catch (e) {
+      if (e.status !== 404) throw e;
+    }
+    localStorage.removeItem("advisory.session");
+  }
+  if (knownClient(selected)) select.value = selected;
+  select.addEventListener("change", openCustomer);
+  const showTab = (name) => {
+    const tab = document.querySelector(`.tab[data-tab="${name}"]`);
+    if (!tab) return;
+    document.querySelectorAll(".tab, .tabpane").forEach((x) => x.classList.remove("active"));
+    tab.classList.add("active"); $(`#tab-${name}`).classList.add("active");
+    localStorage.setItem("advisory.tab", name);
+    if (name === "audit") refreshAudit().catch(console.warn);
+    if (name === "system") renderSystem();
+  };
+  document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
+  showTab(localStorage.getItem("advisory.tab") || "graph");
+  Flow.load().catch((e) => $("#flowBox").replaceChildren(el("p", { class: "warnbox" },
+    `LangGraph-Ansicht nicht verfügbar: ${e.message}. Bitte den Agent-Dienst neu starten (make dev) und die Seite neu laden.`)));
+  $("#flowZoom").addEventListener("click", () => Flow.toggleBig());
+  $("#flowFollow").addEventListener("click", () => Flow.follow());
+  $("#attachBtn").addEventListener("click", openNoteModal);
+  $("#chatForm").addEventListener("submit", (e) => { e.preventDefault(); const t = $("#chatInput").value.trim(); if (t && send(t)) $("#chatInput").value = ""; });
+  $("#pendingBtn").addEventListener("click", () => { if (S.pending) showInterrupt(S.pending); });
+  $("#newSessionBtn").addEventListener("click", newSession);
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!$("#modal").classList.contains("hidden")) closeModal();
+    else Flow.toggleBig(false);
+  });
+  $("#auditRefresh").addEventListener("click", () => refreshAudit().catch(console.warn));
+  $("#systemRefresh").addEventListener("click", renderSystem);
+  await openCustomer();
+}
+
+init().catch((e) => addBubble("error", `Start fehlgeschlagen: ${e.message}`));

@@ -1,0 +1,20 @@
+{
+  "_hinweis": "Synthetische Produkte für den Prototyp. ISINs sind fiktiv.",
+  "products": [
+    {"id": "prd-a", "isin": "DE000DEMO0A1", "name": "Nachhaltigkeitsfonds A", "aliases": ["Fonds A", "Nachhaltigkeitsfonds"],
+     "product_type": "Mischfonds", "knowledge_category": "Fonds", "sri": 3, "risk_class": "B", "holding_years": 5,
+     "sustainable_share_pct": 60, "sfdr_article": 8, "ongoing_costs_pct": 1.20, "themes": ["Nachhaltigkeit", "Klima"], "marketable": true},
+    {"id": "prd-b", "isin": "DE000DEMO0B9", "name": "Mischfonds B", "aliases": ["Fonds B", "Mischfonds"],
+     "product_type": "Mischfonds", "knowledge_category": "Fonds", "sri": 4, "risk_class": "C", "holding_years": 8,
+     "sustainable_share_pct": 35, "sfdr_article": 8, "ongoing_costs_pct": 1.45, "themes": ["Multi-Asset"], "marketable": true},
+    {"id": "prd-c", "isin": "DE000DEMO0C7", "name": "Technologie-ETF C", "aliases": ["ETF C", "Tech-ETF", "Technologie-ETF"],
+     "product_type": "ETF", "knowledge_category": "ETF", "sri": 5, "risk_class": "D", "holding_years": 10,
+     "sustainable_share_pct": 10, "sfdr_article": 6, "ongoing_costs_pct": 0.20, "themes": ["Technologie"], "marketable": true},
+    {"id": "prd-d", "isin": "DE000DEMO0D5", "name": "Anleihefonds D", "aliases": ["Fonds D", "Anleihefonds"],
+     "product_type": "Rentenfonds", "knowledge_category": "Fonds", "sri": 2, "risk_class": "A", "holding_years": 3,
+     "sustainable_share_pct": 40, "sfdr_article": 8, "ongoing_costs_pct": 0.60, "themes": ["Anleihen"], "marketable": true},
+    {"id": "prd-equity", "isin": "DE000DEMO0E3", "name": "Aktien-ETF", "aliases": [],
+     "product_type": "ETF", "knowledge_category": "ETF", "sri": 5, "risk_class": "D", "holding_years": 5,
+     "sustainable_share_pct": 40, "ongoing_costs_pct": 0.35, "marketable": false}
+  ]
+}

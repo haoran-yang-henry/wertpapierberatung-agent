@@ -1,0 +1,24 @@
+{
+  "_hinweis": "EMT-ähnlicher Auszug (vereinfacht, synthetisch), Feldnamen angelehnt an das European MiFID Template. Y = positiver Zielmarkt, N = negativer Zielmarkt, Neutral = nicht adressiert. Für prd-d fehlt der Datensatz absichtlich (→ R-05 UNKNOWN).",
+  "records": [
+    {"00010_EMT_Version": "V4.2-demo", "00030_Financial_Instrument_Identifying_Data": "DE000DEMO0A1",
+     "01010_Investor_Type_Retail": "Y", "01020_Investor_Type_Professional": "Y",
+     "02010_Basic_Investor": "Y", "02020_Informed_Investor": "Y", "02030_Advanced_Investor": "Y",
+     "05010_Return_Profile_Preservation": "Neutral", "05020_Return_Profile_Growth": "Y",
+     "05030_Return_Profile_Income": "Neutral", "05040_Return_Profile_Pension": "Y"},
+    {"00010_EMT_Version": "V4.2-demo", "00030_Financial_Instrument_Identifying_Data": "DE000DEMO0B9",
+     "01010_Investor_Type_Retail": "Y", "01020_Investor_Type_Professional": "Y",
+     "02010_Basic_Investor": "Y", "02020_Informed_Investor": "Y", "02030_Advanced_Investor": "Y",
+     "05010_Return_Profile_Preservation": "Neutral", "05020_Return_Profile_Growth": "Y",
+     "05030_Return_Profile_Income": "Y", "05040_Return_Profile_Pension": "Y"},
+    {"00010_EMT_Version": "V4.2-demo", "00030_Financial_Instrument_Identifying_Data": "DE000DEMO0C7",
+     "01010_Investor_Type_Retail": "Y", "01020_Investor_Type_Professional": "Y",
+     "02010_Basic_Investor": "Neutral", "02020_Informed_Investor": "Y", "02030_Advanced_Investor": "Y",
+     "05010_Return_Profile_Preservation": "N", "05020_Return_Profile_Growth": "Y",
+     "05030_Return_Profile_Income": "Neutral", "05040_Return_Profile_Pension": "Neutral"},
+    {"00010_EMT_Version": "V4.2-demo", "00030_Financial_Instrument_Identifying_Data": "DE000DEMO0E3",
+     "01010_Investor_Type_Retail": "Y", "01020_Investor_Type_Professional": "Y",
+     "02010_Basic_Investor": "Neutral", "02020_Informed_Investor": "Y", "02030_Advanced_Investor": "Y",
+     "05020_Return_Profile_Growth": "Y"}
+  ]
+}

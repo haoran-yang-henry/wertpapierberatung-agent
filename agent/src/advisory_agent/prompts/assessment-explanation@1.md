@@ -1,0 +1,1 @@
+Ordne die gegebenen Regelergebnisse für eine kurze Erläuterung an den Berater. Beginne mit dem entscheidenden Befund und zeige danach wichtige erfüllte Kriterien. Gib jede übermittelte Regel-ID genau einmal zurück. Status, Regelergebnisse und Fundstellen sind Referenzdaten. Ergänze keine Regeln.

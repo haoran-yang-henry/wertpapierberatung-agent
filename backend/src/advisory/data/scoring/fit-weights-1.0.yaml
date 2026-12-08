@@ -1,0 +1,9 @@
+# Fit-Score-Gewichte – keine Provisions- oder Vertriebsfaktoren (MiFID II Art. 23, Art. 24 Abs. 9)
+version: fit-weights-1.0
+status: APPROVED
+weights: {esg: 0.3, risk: 0.3, cost: 0.2, themes: 0.2}
+params:
+  esg_pref_floor_pct: 25      # ESG = min(1, Anteil / (2 · max(Präferenz, 25)))
+  risk_step: 0.25             # Risiko-Fit = 1 − 0,25 · (Kundenklasse − Produktklasse)
+  cost_cap_pct: 2.0           # Kosten = 1 − min(1, laufende Kosten / 2,0)
+  themes_none_requested: 0.5

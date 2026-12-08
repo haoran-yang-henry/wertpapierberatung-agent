@@ -1,0 +1,41 @@
+{
+  "_hinweis": "Synthetische Demodaten – keine echten Personen.",
+  "clients": [
+    {"client_id": "1024", "label": "Kunde 1024", "advisor_id": "B-001"},
+    {"client_id": "2048", "label": "Kunde 2048", "advisor_id": "B-001"}
+  ],
+  "profiles": [
+    {
+      "client_id": "1024",
+      "version": 3,
+      "client_category": "Privatkunde",
+      "risk_class": "C",
+      "horizon_years": 10,
+      "loss_capacity_eur": 20000,
+      "knowledge": {"Fonds": true, "ETF": true, "Anleihen": true, "Aktien": true, "Derivate": false},
+      "knowledge_level": "Erweitert",
+      "objectives": ["Vermögensaufbau"],
+      "sustainability_pref": {"has_preference": true, "min_share_pct": 30},
+      "risk_answers": {"Q1": 2, "Q2": 3, "Q3": 2, "Q4": 2, "Q5": 2},
+      "confirmed_at": "2026-03-15",
+      "source": "CRM",
+      "remarks": []
+    },
+    {
+      "client_id": "2048",
+      "version": 1,
+      "client_category": "Privatkunde",
+      "risk_class": "B",
+      "horizon_years": 5,
+      "loss_capacity_eur": 5000,
+      "knowledge": {"Fonds": true, "ETF": false, "Anleihen": true, "Aktien": false, "Derivate": false},
+      "knowledge_level": "Basis",
+      "objectives": ["Kapitalerhalt"],
+      "sustainability_pref": {"has_preference": false, "min_share_pct": null},
+      "risk_answers": {"Q1": 0, "Q2": 2, "Q3": 1, "Q4": 1, "Q5": 2},
+      "confirmed_at": "2024-05-10",
+      "source": "CRM",
+      "remarks": ["Negativtest: Profil älter als 24 Monate (V-02)"]
+    }
+  ]
+}
