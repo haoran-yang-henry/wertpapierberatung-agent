@@ -174,13 +174,20 @@ class PgDocumentStore:
         except psycopg.errors.UniqueViolation:
             raise InvariantViolation(f"{kind} {id} existiert bereits (parallele Änderung?)") from None
 
-    async def update(self, kind: str, id: str, doc: dict[str, Any]) -> None:
+    async def update(self, kind: str, id: str, doc: dict[str, Any], *, expect: dict[str, Any] | None = None) -> None:
+        # Mit ``expect`` prüft das UPDATE den Zustand selbst: Eine parallele Transaktion, die zuerst committet,
+        # ändert die Zeile – Postgres wertet die Bedingung danach neu aus, die zweite Änderung trifft keine Zeile.
+        sql, args = "UPDATE advisory.aggregate SET doc = %s, updated_at = now() WHERE kind = %s AND id = %s", [Jsonb(doc), kind, id]
+        if expect:
+            sql += " AND doc @> %s"
+            args.append(Jsonb(expect))
         async with _conn(self._pool) as conn:
-            cur = await conn.execute(
-                "UPDATE advisory.aggregate SET doc = %s, updated_at = now() WHERE kind = %s AND id = %s",
-                (Jsonb(doc), kind, id))
-            if cur.rowcount != 1:
-                raise NotFound(f"{kind} {id} nicht gefunden")
+            updated = (await conn.execute(sql, args)).rowcount == 1
+        if updated:
+            return
+        if expect and await self.get(kind, id) is not None:
+            raise InvariantViolation(f"{kind} {id} wurde parallel geändert", expected=expect)
+        raise NotFound(f"{kind} {id} nicht gefunden")
 
     async def get(self, kind: str, id: str) -> dict[str, Any] | None:
         async with _conn(self._pool) as conn:
@@ -212,10 +219,13 @@ class MemoryDocumentStore:
             raise InvariantViolation(f"{kind} {id} existiert bereits (parallele Änderung?)")
         self._rows[(kind, id)] = {"client_id": client_id, "session_id": session_id, "doc": copy.deepcopy(doc)}
 
-    async def update(self, kind: str, id: str, doc: dict[str, Any]) -> None:
-        if (kind, id) not in self._rows:
+    async def update(self, kind: str, id: str, doc: dict[str, Any], *, expect: dict[str, Any] | None = None) -> None:
+        row = self._rows.get((kind, id))
+        if row is None:
             raise NotFound(f"{kind} {id} nicht gefunden")
-        self._rows[(kind, id)]["doc"] = copy.deepcopy(doc)
+        if expect and any(row["doc"].get(k) != v for k, v in expect.items()):
+            raise InvariantViolation(f"{kind} {id} wurde parallel geändert", expected=expect)
+        row["doc"] = copy.deepcopy(doc)
 
     async def get(self, kind: str, id: str) -> dict[str, Any] | None:
         row = self._rows.get((kind, id))

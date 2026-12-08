@@ -73,6 +73,14 @@ test("session list switches between sessions; F01 note runs through the profile 
   await modal.getByRole("button", { name: "Notiz auswerten", exact: true }).click();
   await expect(modal).toContainText("Profiländerungen bestätigen");
   await expect(page.locator(".bubble.advisor.note")).toContainText("Gesprächsnotiz");
+  const create = modal.getByRole("button", { name: "Profil v4 anlegen" });
+  const value = modal.locator('input[placeholder="z. B. 8 Jahre"]');
+  await expect(create).toBeDisabled();
+  await modal.getByRole("radio", { name: "Ändern" }).check();
+  await expect(create).toBeDisabled();  // „Ändern“ ohne Wert würde der Core ablehnen (422)
+  await value.fill("8 Jahre");
+  await expect(create).toBeEnabled();
+  await value.fill("");
   await modal.getByRole("radio", { name: "Ablehnen" }).check();
   await modal.locator('input[placeholder="Begründung / Kundenaussage"]').fill("Kunde bestätigt 10 Jahre");
   await modal.getByRole("button", { name: "Profil v4 anlegen" }).click();

@@ -839,6 +839,13 @@ function openSelectionModal(d) {
   $("#modal").classList.remove("hidden");
 }
 
+// Eingabehilfe für „Ändern“: Der Core liest den Wert wie eine Notizangabe (Anlageziele nur aus dem Vokabular).
+const EDIT_HINT = {
+  horizon_years: "z. B. 8 Jahre", loss_capacity_eur: "z. B. 20.000 €", planned_amount_eur: "z. B. 50.000 €",
+  objectives: "Vermögensaufbau, Altersvorsorge, Ertrag oder Kapitalerhalt", sustainability_min_share_pct: "z. B. 30 %",
+  knowledge: "z. B. Fonds, ETF", risk_attitude: "z. B. aussitzen / verkaufen / nachkaufen",
+};
+
 function openProfileModal(d) {
   const pending = new Set(d.pending);
   const controls = {};
@@ -846,7 +853,7 @@ function openProfileModal(d) {
     let decisionCell;
     if (pending.has(c.change_id)) {
       const name = `dec-${c.change_id}`;
-      const value = el("input", { type: "text", placeholder: "neuer Wert (bei Ändern)" });
+      const value = el("input", { type: "text", placeholder: EDIT_HINT[c.field] || "neuer Wert (bei Ändern)", oninput: validate });
       const comment = el("input", { type: "text", placeholder: "Begründung / Kundenaussage" });
       const radios = [["ACCEPT", "Übernehmen"], ["REJECT", "Ablehnen"], ["EDIT", "Ändern"]].map(([v, l]) =>
         el("label", {}, el("input", { type: "radio", name, value: v, onchange: validate }), ` ${l}`));
@@ -862,8 +869,13 @@ function openProfileModal(d) {
       el("td", {}, decisionCell));
   });
   const ok = el("button", { class: "btn primary", onclick: () => submit("APPROVE") }, `Profil v${d.base_version + 1} anlegen`);
+  // Jede offene Änderung braucht eine Entscheidung; „Ändern“ zusätzlich einen Wert – sonst lehnt der Core ab (422)
+  // und die Bestätigung wäre verbraucht.
   function validate() {
-    ok.disabled = Object.values(controls).some((c) => !document.querySelector(`input[name="${c.name}"]:checked`));
+    ok.disabled = Object.values(controls).some((c) => {
+      const action = document.querySelector(`input[name="${c.name}"]:checked`)?.value;
+      return !action || (action === "EDIT" && !c.value.value.trim());
+    });
   }
   function submit(decision) {
     const decisions = Object.entries(controls).map(([id, c]) => ({

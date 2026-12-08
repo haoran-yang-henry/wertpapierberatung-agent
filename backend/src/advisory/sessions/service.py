@@ -3,7 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from advisory.sessions.domain import AdvisorySession
-from advisory.shared.kernel import DomainEvent, EventBus, InvariantViolation, NotFound, new_id
+from advisory.shared.kernel import DomainEvent, EventBus, Forbidden, InvariantViolation, NotFound, new_id
 from advisory.shared.ports import DocumentStore
 
 SESSION = "session"
@@ -30,6 +30,18 @@ class SessionService:
         if client_id is not None and session.client_id != client_id:
             raise InvariantViolation("Sitzung gehört zu einem anderen Kunden")
         return session
+
+    async def advisor_for(self, session_id: str | None, claimed: str | None = None) -> str:
+        """Wer eine Freigabe erteilt, ergibt sich aus der Sitzung – nicht aus dem Request-Body. Eine abweichende
+        Angabe wird abgelehnt (im Zielbild kommt die Identität aus dem IAM-Token, Folie 7)."""
+        if session_id is None:
+            if not claimed:
+                raise InvariantViolation("Freigabe ohne Beratungssitzung: Berater unbekannt")
+            return claimed
+        advisor = (await self.get(session_id)).advisor_id
+        if claimed and claimed != advisor:
+            raise Forbidden("Berater gehört nicht zu dieser Sitzung", session_id=session_id)
+        return advisor
 
     async def for_client(self, client_id: str) -> list[AdvisorySession]:
         """Alle Sitzungen eines Kunden, neueste zuerst (Sitzungsverlauf im Berater-Cockpit)."""

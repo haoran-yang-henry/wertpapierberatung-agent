@@ -80,3 +80,27 @@ async def test_stored_response_survives_process_restart(pg_core):
         assert replay.json() == first.json() and replay.headers["idempotent-replayed"] == "true"
     finally:
         await other_process.close()
+
+
+
+async def test_parallel_confirmations_confirm_a_recommendation_once(pg_core):
+    """Zwei gleichzeitige Bestätigungen (verschiedene Keys, verschiedene Beträge): genau eine gewinnt, die andere 409."""
+    from decimal import Decimal
+
+    from golden import run_s2, start_session
+
+    sid = await start_session(pg_core)
+    await run_s2(pg_core, sid)
+    assessments = await pg_core.suitability.assess(client_id="1024", product_ids=["prd-a", "prd-b", "prd-c", "prd-d"],
+                                                   amount_eur=Decimal(50000), session_id=sid)
+    rec = await pg_core.recommendations.propose(session_id=sid, client_id="1024",
+                                                assessment_ids=[a.id for a in assessments], themes=[])
+    await pg_core.recommendations.attach_template(rec.id)
+    url = f"/api/v1/recommendations/{rec.id}/confirm"
+    bodies = [{"selections": [{"product_id": "prd-a", "amount_eur": amount}]} for amount in (30000, 20000)]
+    async with _client(pg_core) as api:
+        responses = await asyncio.gather(*(api.post(url, json=b, headers={"Idempotency-Key": f"pg-confirm:{i}"})
+                                           for i, b in enumerate(bodies)))
+        assert sorted(r.status_code for r in responses) == [200, 409]
+        events = (await api.get("/api/v1/audit/events", params={"session_id": sid})).json()
+    assert [e["body"]["event_type"] for e in events].count("RECOMMENDATION_CONFIRMED") == 1

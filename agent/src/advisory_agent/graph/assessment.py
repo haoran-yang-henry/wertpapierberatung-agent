@@ -11,7 +11,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
-from advisory_agent.graph.events import emit, step
+from advisory_agent.graph.events import audit, emit, step
 from advisory_agent.graph.state import AdvisoryState, AgentContext
 from advisory_agent.llm import LLMGateway, parse_structured, task_prompt
 
@@ -93,7 +93,10 @@ async def confirm_assessment(state: AdvisoryState, runtime: R) -> dict:
     assessment = case["assessment"]
     decision = interrupt({"kind": "confirm_assessment", "assessment_id": assessment["id"],
                           "product_name": assessment["product_name"], "status": assessment["status"]})
-    if decision["decision"] == "CANCEL":
+    await audit(runtime, "HITL_DECIDED", state["session_id"],
+                {**decision, "kind": "confirm_assessment", "assessment_id": assessment["id"],
+                 "advisor_id": runtime.context.advisor_id})
+    if decision.get("decision") == "CANCEL":
         return {"answer": "Die Prüfung bleibt ohne Beraterbestätigung gespeichert.", "__summary__": "Nicht bestätigt"}
     review = await runtime.context.core.review_assessment(assessment["id"], state["session_id"])
     case = {**case, "review": review}

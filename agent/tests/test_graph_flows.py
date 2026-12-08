@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from langgraph.types import Command
 
+from advisory_agent.main import MessageIn, message_payload
 from conftest import collect, of, result
 
 NOTE = """(1) Kunde möchte 50.000 € aus einem fälligen Festgeld langfristig anlegen; Ziel ist Vermögensaufbau.
@@ -216,3 +217,44 @@ async def test_assessment_card_shows_the_checked_profile(runner, core_client, mo
     r02 = next(c for c in case["assessment"]["criteria"] if c["rule_id"] == "R-02")
     assert loaded != 3 and r02["expected"] == 3 and case["horizon_years"] == 3
     assert case["risk_profile"] == next(c["expected"] for c in case["assessment"]["criteria"] if c["rule_id"] == "R-01")
+
+
+
+async def test_new_theme_plan_shows_the_new_recommendation_steps(runner, core_client):
+    """Ein neues Thema erzwingt eine neue Empfehlung mit Begründung. Plan und Ausführung nutzen dieselbe Regel;
+    collect() prüft, dass der angezeigte Plan dem gelaufenen Pfad entspricht."""
+    sid = await new_session(core_client)
+    await collect(runner, sid, await runner.message_input(sid, "Welche Produkte passen?", None))
+    ev = await collect(runner, sid, await runner.message_input(sid, "Welche Produkte passen zum Thema Klima?", None))
+    steps = [s["id"] for s in of(ev, "plan")[0]["steps"]]
+    assert "recommend" in steps and "explain" in steps and "check_explanation" in steps
+
+
+async def test_core_rejection_ends_the_run_and_keeps_the_session_usable(runner, core_client):
+    """Eine andere Sitzung ändert das Profil, während die Freigabe einer Einzelprüfung offen ist: Der Core lehnt die
+    Freigabe ab (409). „Fortsetzen“ bekäme dieselbe gespeicherte Ablehnung – deshalb endet der Lauf, und die Sitzung
+    nimmt neue Nachrichten an. Die Entscheidung des Beraters steht trotzdem im Audit."""
+    sid, other = await new_session(core_client), await new_session(core_client)
+    ev = await collect(runner, sid, await runner.message_input(sid, "Prüfe die Geeignetheit von Aktien-ETF.", None))
+    assert of(ev, "interrupt")[0]["kind"] == "confirm_assessment"
+    current = (await core_client.profile("1024"))["profile"]
+    await core_client.edit_profile("1024", other, {"base_version": current["version"], "horizon_years": 3})
+    events = [(e.event, e.data) async for e in runner.run(sid, Command(resume={"decision": "APPROVE"}))]
+    [error] = of(events, "error")
+    assert error["status"] == 409 and error["recoverable"] is False and "neue Anfragen" in error["detail"]
+    assert of(events, "run_completed")[-1]["status"] == "FAILED"
+    assert (await runner.snapshot(sid))["next"] == []
+    await message_payload(sid, MessageIn(text="Was bedeutet Risikoklasse C?"), runner)  # kein 409 mehr
+    ev = await collect(runner, sid, await runner.message_input(sid, "Was bedeutet Risikoklasse C?", None))
+    assert of(ev, "run_completed")[-1]["status"] == "COMPLETED"
+    decided = [e["body"]["payload"] for e in await core_client.audit_events(sid) if e["body"]["event_type"] == "HITL_DECIDED"]
+    assert [(d["kind"], d["decision"]) for d in decided] == [("confirm_assessment", "APPROVE")]
+
+
+async def test_cancelled_assessment_review_is_audited(runner, core_client):
+    sid = await new_session(core_client)
+    await collect(runner, sid, await runner.message_input(sid, "Prüfe die Geeignetheit von Aktien-ETF.", None))
+    ev = await collect(runner, sid, Command(resume={"decision": "CANCEL"}))
+    assert result(ev, "answer")["text"].startswith("Die Prüfung bleibt ohne Beraterbestätigung")
+    decided = [e["body"]["payload"] for e in await core_client.audit_events(sid) if e["body"]["event_type"] == "HITL_DECIDED"]
+    assert [(d["kind"], d["decision"]) for d in decided] == [("confirm_assessment", "CANCEL")]

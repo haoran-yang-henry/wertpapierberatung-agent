@@ -26,6 +26,9 @@ _MISSING_LABELS = {
     "product.sustainable_share_pct": "Nachhaltiger Anteil des Produkts fehlt",
     "profile.loss_capacity_eur": "Verlusttragfähigkeit fehlt im Profil",
     "profile.horizon_years": "Anlagehorizont fehlt im Profil",
+    "profile.client_category": "Kundengattung fehlt im Profil",
+    "profile.knowledge_level": "Kenntnisstufe fehlt im Profil",
+    "profile.objectives": "Anlageziele fehlen im Profil",
 }
 _FLAG_LABELS = {"profile_valid": "Profil gültig", "master_data_complete": "Produktstammdaten vollständig"}
 
@@ -205,13 +208,19 @@ def _op_in_target_market(r: RuleDef, ctx: dict[str, Any], tables: dict[str, Any]
     level = profile.get("knowledge_level")
     category = profile.get("client_category")
     objectives = set(profile.get("objectives") or [])
+    # Fehlende Kundenangaben sind offen (UNKNOWN → Prüfung erforderlich), nicht „nicht geeignet“.
+    for path, value in (("profile.client_category", category), ("profile.knowledge_level", level),
+                        ("profile.objectives", objectives)):
+        if not value:
+            raise Missing(path)
     negative = objectives & set(tm.get("negative_objectives") or [])
-    shown = ", ".join(sorted(objectives)) or "keine"
+    shown = ", ".join(sorted(objectives))
     # Jede Teilprüfung nennt Kundenwert und Zielmarkt: Der Berater sieht, welche Profilangabe er klären muss.
     checks = [
-        (category in tm["client_types"], f"Kundengattung {category or 'fehlt'} nicht im Zielmarkt"),
+        (category in tm["client_types"], f"Kundengattung {category} nicht im Zielmarkt"),
         (level in levels and levels.index(level) >= levels.index(tm["knowledge_min"]),
-         f"Kenntnisstufe {level or 'fehlt'} < {tm['knowledge_min']}"),
+         f"Kenntnisstufe {level} < {tm['knowledge_min']}" if level in levels
+         else f"Kenntnisstufe „{level}“ nicht im Vokabular ({', '.join(levels)})"),
         (bool(objectives & set(tm["objectives"])),
          f"Anlageziel {shown} nicht im Zielmarkt ({', '.join(tm['objectives']) or '–'})"),
         (not negative, f"{', '.join(sorted(negative))} im negativen Zielmarkt"),

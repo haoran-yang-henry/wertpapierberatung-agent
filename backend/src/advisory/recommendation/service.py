@@ -31,6 +31,9 @@ from advisory.suitability.service import SuitabilityService
 RECOMMENDATION = "recommendation"
 
 
+PROPOSED = {"status": "PROPOSED"}  # Bestätigung und Begründung nur auf einem offenen Vorschlag (parallel: 409)
+
+
 class RecommendationService:
     def __init__(self, store: DocumentStore, bus: EventBus, catalog: ProductCatalog, profiling: ProfilingService,
                  suitability: SuitabilityService, knowledge: KnowledgeService, sessions: SessionService,
@@ -117,7 +120,7 @@ class RecommendationService:
         violations = self.policy.check(rec, paragraphs, facts)
         if violations:
             rec = rec.model_copy(update={"rejected_explanations": rec.rejected_explanations + 1})
-            await self._store.update(RECOMMENDATION, rec.id, rec.model_dump(mode="json"))
+            await self._store.update(RECOMMENDATION, rec.id, rec.model_dump(mode="json"), expect=PROPOSED)
             await self._bus.publish(DomainEvent("EXPLANATION_REJECTED", {
                 "recommendation_id": rec.id, "generated_by": generated_by,
                 "violations": [v.model_dump() for v in violations]}, session_id=rec.session_id, actor=actor))
@@ -139,7 +142,7 @@ class RecommendationService:
         paragraphs = sorted(paragraphs, key=lambda p: order.get(p.product_id, 99))
         explanation = Explanation(paragraphs=paragraphs, text=compose(rec, paragraphs), generated_by=generated_by)
         rec = rec.model_copy(update={"explanation": explanation})
-        await self._store.update(RECOMMENDATION, rec.id, rec.model_dump(mode="json"))
+        await self._store.update(RECOMMENDATION, rec.id, rec.model_dump(mode="json"), expect=PROPOSED)
         await self._bus.publish(DomainEvent("EXPLANATION_ACCEPTED", {
             "recommendation_id": rec.id, "generated_by": generated_by,
             "paragraph_chars": {p.product_id: len(p.text) for p in paragraphs}}, session_id=rec.session_id, actor=actor))
@@ -176,7 +179,7 @@ class RecommendationService:
                                     for s, a in zip(selections, recheck, strict=True)]),
             recheck_assessment_ids=[a.id for a in recheck], portfolio_check=r03p, advisor_id=advisor_id)
         rec = rec.model_copy(update={"status": "CONFIRMED", "confirmation": confirmation})
-        await self._store.update(RECOMMENDATION, rec.id, rec.model_dump(mode="json"))
+        await self._store.update(RECOMMENDATION, rec.id, rec.model_dump(mode="json"), expect=PROPOSED)
         await self._bus.publish(DomainEvent("RECOMMENDATION_CONFIRMED", {
             "recommendation_id": rec.id, "selections": confirmation.selections,
             "portfolio_check": {"outcome": r03p.outcome, "detail": r03p.detail}}, session_id=rec.session_id,

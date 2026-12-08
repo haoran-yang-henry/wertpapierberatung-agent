@@ -40,7 +40,7 @@ class ExtractionIn(BaseModel):
 
 
 class DecisionIn(BaseModel):
-    advisor_id: str
+    advisor_id: str | None = None  # optional: maßgeblich ist der Berater der Sitzung, Abweichung → 403
     decisions: list[FieldDecision] = []
 
 
@@ -125,8 +125,10 @@ async def get_extraction(extraction_id: str, c: C) -> ProfileExtraction:
 
 @router.post("/profiles/extractions/{extraction_id}/decision", response_model=DecisionOut)
 async def decide(extraction_id: str, body: DecisionIn, c: C) -> DecisionOut:
-    result = await c.profiling.decide(extraction_id, body.decisions, body.advisor_id)
+    extraction = await c.profiling.extraction(extraction_id)
+    advisor_id = await c.sessions.advisor_for(extraction.session_id, body.advisor_id)
+    result = await c.profiling.decide(extraction_id, body.decisions, advisor_id)
     if result.planned_amount_eur is not None and result.extraction.session_id:
-        await c.sessions.update_planned_amount(result.extraction.session_id, result.planned_amount_eur, body.advisor_id)
+        await c.sessions.update_planned_amount(result.extraction.session_id, result.planned_amount_eur, advisor_id)
     _, report = await c.profiling.validated(result.profile.client_id)
     return DecisionOut(extraction=result.extraction, profile=result.profile, validation=report)

@@ -20,7 +20,7 @@ from langgraph.types import Command, Send, interrupt
 from advisory_agent import tracing
 from advisory_agent.core_client import CoreError
 from advisory_agent.graph.conversation import conversation_prompt, follow_up_products
-from advisory_agent.graph.events import NODE_META, emit, step
+from advisory_agent.graph.events import NODE_META, audit, emit, step
 from advisory_agent.graph.assessment import ASSESSMENT_STEPS
 from advisory_agent.graph.state import AdvisoryState, AgentContext, AssessTask
 from advisory_agent.guards import inspect_input, references_other_customer
@@ -41,14 +41,6 @@ log = logging.getLogger(__name__)
 R = Runtime[AgentContext]
 MAX_EXPLANATION_ATTEMPTS = 2
 MIN_CONFIDENCE = 0.6
-
-
-async def audit(rt: R, event_type: str, session_id: str | None, payload: dict[str, Any]) -> None:
-    """Agent-Ereignisse in die fachliche Hash-Kette des Core schreiben (best effort, blockiert nie den Lauf)."""
-    try:
-        await rt.context.core.agent_event(event_type, session_id, payload)
-    except Exception as e:  # noqa: BLE001
-        log.warning("Audit-Ereignis %s nicht geschrieben: %s", event_type, e)
 
 
 def _last_human(state: AdvisoryState) -> HumanMessage | None:
@@ -138,13 +130,21 @@ def fresh_assessments(state: AdvisoryState) -> dict[str, Any]:
     return {pid: a for pid, a in (state.get("assessments") or {}).items() if same_amount(a.get("amount_eur"))}
 
 
-def plan_for(intent: str, state: AdvisoryState, wanted: list[str]) -> list[dict[str, str]]:
+def reusable_recommendation(rec: dict[str, Any] | None, profile_version: Any, intent: str, themes: list[str]) -> bool:
+    """Offene, begründete Empfehlung zum aktuellen Profil, die die gewünschten Themen schon abdeckt.
+    Eine Regel für Plan (route_intent) und Ausführung (recommend): Der angezeigte Plan ist der tatsächliche Ablauf."""
+    return (bool(rec) and rec.get("profile_version") == profile_version and rec.get("status") == "PROPOSED"
+            and bool(rec.get("has_explanation"))
+            and (intent == "SELECT" or set(rec.get("requested_themes") or []) >= set(themes)))
+
+
+def plan_for(intent: str, state: AdvisoryState, wanted: list[str], themes: list[str] | None = None) -> list[dict[str, str]]:
     """Ausführungsplan deterministisch aus Intent und vorhandenen Vorbedingungen – nicht vom LLM erzeugt."""
-    rec = state.get("recommendation")
     profile = state.get("profile") or {}
     current = state.get("assessed_profile_version") == profile.get("version")
     missing = [p for p in wanted if p not in fresh_assessments(state)]
-    rec_fresh = bool(rec) and current and rec.get("status") == "PROPOSED" and rec.get("has_explanation")
+    rec_fresh = current and reusable_recommendation(state.get("recommendation"), profile.get("version"), intent,
+                                                    sorted(set(themes or [])))
     assess = ["plan_assessments", *(["assess_product"] if missing else []), "collect_assessments"]
     if intent == "RECOMMEND":
         steps = ["load_context", *assess, "recommend", *([] if rec_fresh else ["explain", "check_explanation"])]
@@ -238,7 +238,7 @@ async def route_intent(state: AdvisoryState, runtime: R) -> dict[str, Any]:
         router["product_ids"] = []
     wanted = await _product_ids(runtime) if intent in ("RECOMMEND", "SELECT") else router["product_ids"] if intent == "ASSESS" else []
     emit("plan", {"intent": intent, "confidence": decision.confidence, "reason": decision.reason,
-                  "router_model": meta["model"], "steps": plan_for(intent, state, wanted)})
+                  "router_model": meta["model"], "steps": plan_for(intent, state, wanted, decision.themes)})
     await audit(runtime, "AGENT_ROUTED", state.get("session_id"),
                 {"intent": intent, "confidence": decision.confidence, "model": meta["model"],
                  "prompt_version": meta.get("prompt_version"), "product_ids": router["product_ids"]})
@@ -357,9 +357,7 @@ async def recommend(state: AdvisoryState, runtime: R) -> dict[str, Any]:
     core = runtime.context.core
     rec = state.get("recommendation")
     themes = sorted(set(state["router"].get("themes") or []))
-    reusable = (rec and rec["profile_version"] == state["profile"]["version"] and rec["status"] == "PROPOSED"
-                and rec["has_explanation"] and (state["intent"] == "SELECT" or set(rec["requested_themes"]) >= set(themes)))
-    if reusable:
+    if reusable_recommendation(rec, state["profile"]["version"], state["intent"], themes):
         full = await core.recommendation(rec["id"])
         emit("result", {"type": "recommendation", "payload": _rec_summary(full)})
         emit("result", {"type": "explanation", "payload": {"recommendation_id": full["id"], **full["explanation"]}})
@@ -504,7 +502,7 @@ def _rejection_text(problem: dict[str, Any]) -> str:
 async def recheck_and_confirm(state: AdvisoryState, runtime: R) -> dict[str, Any]:
     rec = state["recommendation"]
     try:
-        full = await runtime.context.core.confirm(rec["id"], runtime.context.advisor_id, state["selection"] or [])
+        full = await runtime.context.core.confirm(rec["id"], state["selection"] or [])
     except CoreError as e:
         if e.status not in (409, 422):
             raise
@@ -593,8 +591,7 @@ async def confirm_profile(state: AdvisoryState, runtime: R) -> Command:
 async def apply_profile_changes(state: AdvisoryState, runtime: R) -> dict[str, Any]:
     ext = state["extraction"]
     try:
-        out = await runtime.context.core.decide_extraction(ext["id"], runtime.context.advisor_id,
-                                                           state.get("profile_decisions") or [])
+        out = await runtime.context.core.decide_extraction(ext["id"], state.get("profile_decisions") or [])
     except CoreError as e:
         if e.status not in (409, 422):
             raise

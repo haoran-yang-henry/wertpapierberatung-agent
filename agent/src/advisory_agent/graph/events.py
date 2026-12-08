@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -11,6 +12,16 @@ from langgraph.config import get_config, get_stream_writer
 from langgraph.types import Command
 
 from advisory_agent.core_client import WRITE_SCOPE, WriteScope
+
+log = logging.getLogger(__name__)
+
+
+async def audit(rt: Any, event_type: str, session_id: str | None, payload: dict[str, Any]) -> None:
+    """Agent-Ereignisse in die fachliche Hash-Kette des Core schreiben (best effort, blockiert nie den Lauf)."""
+    try:
+        await rt.context.core.agent_event(event_type, session_id, payload)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Audit-Ereignis %s nicht geschrieben: %s", event_type, e)
 
 # Komponenten entsprechen den Kästen der Architekturfolie (PPT S. 7)
 NODE_META: dict[str, tuple[str, str]] = {

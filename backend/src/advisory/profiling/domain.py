@@ -159,6 +159,7 @@ _REQUIRED = {
     "horizon_years": "Anlagehorizont",
     "loss_capacity_eur": "Verlusttragfähigkeit",
     "knowledge": "Kenntnisse",
+    "knowledge_level": "Kenntnisstufe",
     "objectives": "Anlageziele",
     "sustainability_pref": "Nachhaltigkeitspräferenz",
 }
@@ -244,8 +245,11 @@ FIELD_LABELS = {
     "knowledge": "Kenntnisse und Erfahrungen",
     "risk_attitude": "Risikobereitschaft",
 }
+# Schlüsselwort → Anlageziel aus dem gemeinsamen Vokabular (INVESTMENT_OBJECTIVES). „rente“ fehlt bewusst: „Renten“ heißt
+# auch Anleihen.
 _OBJECTIVE_VOCAB = {"vermögensaufbau": "Vermögensaufbau", "wachstum": "Vermögensaufbau", "kapitalerhalt": "Kapitalerhalt",
-                    "altersvorsorge": "Altersvorsorge", "ertrag": "Ertrag", "einkommen": "Ertrag"}
+                    "werterhalt": "Kapitalerhalt", "altersvorsorge": "Altersvorsorge", "ruhestand": "Altersvorsorge",
+                    "ertrag": "Ertrag", "erträge": "Ertrag", "einkommen": "Ertrag", "ausschüttung": "Ertrag"}
 _KNOWLEDGE_VOCAB = {"fonds": "Fonds", "etf": "ETF", "etfs": "ETF", "anleihen": "Anleihen", "aktien": "Aktien",
                     "derivate": "Derivate", "derivaten": "Derivate", "zertifikate": "Zertifikate"}
 _RISK_ATTITUDE = [("deutlich nachkaufen", 4), ("teilweise verkaufen", 1), ("alles verkaufen", 0), ("nachkaufen", 3),
@@ -341,12 +345,16 @@ def parse_years(text: str) -> dict[str, int] | None:
 
 
 def parse_objectives(text: str) -> list[str] | None:
+    """Nur Ziele aus dem Vokabular: R-05 vergleicht wörtlich mit dem Zielmarkt. Ist ein Teil nicht zuordenbar, ist der
+    ganze Wert unlesbar – Freitext wie „Ruhestandsplanung für die Enkel“ gelangt nicht ungeprüft ins Profil."""
     out: list[str] = []
     for part in re.split(r"[,;/]|\bund\b", text):
         key = normalize_text(part)
         if not key:
             continue
-        label = next((v for k, v in _OBJECTIVE_VOCAB.items() if k in key), part.strip().capitalize())
+        label = next((v for k, v in _OBJECTIVE_VOCAB.items() if k in key), None)
+        if label is None:
+            return None
         if label not in out:
             out.append(label)
     return out or None
@@ -414,7 +422,7 @@ def assess_field(field: ExtractedField, profile: ClientProfile, planned_amount: 
     if field.field == "objectives":
         parsed_obj, cur_obj = parse_objectives(v), list(profile.objectives)
         if not parsed_obj:
-            return "UNPARSEABLE", None, cur_obj, "Kein Anlageziel erkennbar"
+            return "UNPARSEABLE", None, cur_obj, f"Kein Anlageziel aus dem Vokabular erkennbar ({', '.join(INVESTMENT_OBJECTIVES)})"
         if not cur_obj:
             return "NEW", parsed_obj, cur_obj, "Im Profil kein Anlageziel erfasst"
         if set(parsed_obj) <= set(cur_obj):
@@ -559,12 +567,13 @@ def apply_decisions(extraction: ProfileExtraction, profile: ClientProfile, decis
         remarks.append(f"{as_of:%d.%m.%Y} · {c.label}: „{c.proposed_value}“ übernommen"
                        + (" (geändert)" if d.action == "EDIT" else "") + (f" – {d.comment}" if d.comment else ""))
 
+    # Die Notiz bestätigt nur die entschiedenen Felder. Bestätigungsdatum und -person (V-02) bleiben: Das Gesamtprofil
+    # bestätigt der Berater ausdrücklich im Profileditor – sonst würde eine Notiz ein veraltetes Profil „auffrischen“,
+    # auch wenn alle Vorschläge abgelehnt wurden.
     new_profile = profile.model_copy(update={
         **upd,
         "version": profile.version + 1,
         "source": "ADVISOR_CONFIRMED",
-        "confirmed_at": as_of,
-        "confirmed_by": advisor_id,
         "based_on_extraction": extraction.id,
         "remarks": remarks,
         "created_at": utcnow(),

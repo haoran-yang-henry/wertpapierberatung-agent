@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import pytest
 
-from advisory.recommendation.domain import Selection
+from advisory.recommendation.domain import Selection, fit_score
 from golden import run_s2, start_session
 
 GOLDEN = {
@@ -126,3 +126,27 @@ async def test_assessments_from_other_session_or_amount_are_refused(core):
                                             session_id=sid)
     with pytest.raises(InvariantViolation, match="Anlagebetrag"):
         await core.recommendations.propose(session_id=sid, client_id="1024", assessment_ids=[smaller[0].id], themes=[])
+
+
+
+async def test_zero_running_costs_score_best_not_worst(core):
+    product = core.catalog.get("prd-a").model_copy(update={"ongoing_costs_pct": Decimal(0)})
+    fit = fit_score(product, client_risk_class="C", sustainability_min_pct=None, requested_themes=set(),
+                    weights=core.recommendations.weights)
+    assert fit.cost == Decimal("1.000")
+    missing = fit_score(product.model_copy(update={"ongoing_costs_pct": None}), client_risk_class="C",
+                        sustainability_min_pct=None, requested_themes=set(), weights=core.recommendations.weights)
+    assert missing.cost == Decimal("0.000")
+
+
+async def test_confirmation_is_attributed_to_the_session_advisor(core, api):
+    sid = await start_session(core)
+    await run_s2(core, sid)
+    rec = await _recommend(core, sid)
+    await core.recommendations.attach_template(rec.id)
+    url = f"/api/v1/recommendations/{rec.id}/confirm"
+    body = {"selections": [{"product_id": "prd-a", "amount_eur": 30000}, {"product_id": "prd-b", "amount_eur": 20000}]}
+    assert (await api.post(url, json={**body, "advisor_id": "B-999"})).status_code == 403
+    done = await api.post(url, json=body)
+    assert done.status_code == 200 and done.json()["confirmation"]["advisor_id"] == "B-001"
+    assert (await api.post(url, json=body)).status_code == 409  # bereits bestätigt

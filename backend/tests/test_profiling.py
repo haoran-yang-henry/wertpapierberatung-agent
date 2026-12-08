@@ -2,9 +2,19 @@ from __future__ import annotations
 
 import pytest
 
-from advisory.profiling.domain import ExtractedField, FieldDecision, ProfileEdit, score_risk
-from advisory.shared.kernel import InvariantViolation
-from golden import GOLDEN_FIELDS, NOTE, start_session
+from advisory.profiling.domain import (
+    _KNOWLEDGE_VOCAB,
+    _OBJECTIVE_VOCAB,
+    ExtractedField,
+    FieldDecision,
+    ProfileEdit,
+    parse_objectives,
+    score_risk,
+    validate_profile,
+)
+from advisory.shared.kernel import INVESTMENT_OBJECTIVES, KNOWLEDGE_CATEGORIES, Forbidden, InvariantViolation
+from advisory.suitability.domain import assess_product
+from golden import AS_OF, GOLDEN_FIELDS, NOTE, start_session
 
 
 async def test_profile_1024_valid(core):
@@ -123,3 +133,54 @@ async def test_target_market_finding_names_client_value_and_target_market(core):
     assert r05["prd-a"].detail == "Nicht erfüllt: Anlageziel Kapitalerhalt nicht im Zielmarkt (Vermögensaufbau, Altersvorsorge)"
     assert r05["prd-c"].detail == ("Nicht erfüllt: Kenntnisstufe Basis < Erweitert; Anlageziel Kapitalerhalt nicht im "
                                    "Zielmarkt (Vermögensaufbau); Kapitalerhalt im negativen Zielmarkt")
+
+
+def test_note_objectives_map_to_the_shared_vocabulary_only():
+    """R-05 vergleicht wörtlich: Aus einer Notiz gelangt kein Freitext-Anlageziel ins Profil."""
+    assert parse_objectives("Ruhestandsplanung") == ["Altersvorsorge"]
+    assert parse_objectives("Wachstum und Werterhalt") == ["Vermögensaufbau", "Kapitalerhalt"]
+    assert parse_objectives("Rentenfonds") is None  # „Renten“ = Anleihen, kein Anlageziel
+    assert parse_objectives("Vermögensaufbau, Urlaubskasse") is None
+    assert set(_OBJECTIVE_VOCAB.values()) <= set(INVESTMENT_OBJECTIVES)
+    assert set(_KNOWLEDGE_VOCAB.values()) <= set(KNOWLEDGE_CATEGORIES)
+
+
+async def test_missing_knowledge_level_blocks_profile_and_leaves_r05_open(core):
+    """Ohne Kenntnisstufe ist das Profil unvollständig (V-01); R-05 meldet „fehlt“ statt „nicht geeignet“."""
+    profile, _ = await core.profiling.validated("1024")
+    incomplete = profile.model_copy(update={"knowledge_level": None})
+    v01 = next(f for f in validate_profile(incomplete, AS_OF).findings if f.check_id == "V-01")
+    assert v01.severity == "ERROR" and "Kenntnisstufe" in v01.message
+    product = core.catalog.get("prd-a").model_dump()
+    a = assess_product(ruleset=core.suitability.ruleset, profile=incomplete.model_dump(), product=product,
+                       context={"amount_eur": None, "profile_valid": True}, client_id="1024",
+                       profile_version=incomplete.version, session_id=None, amount_eur=None, purpose="ASSESSMENT")
+    r05 = next(c for c in a.criteria if c.rule_id == "R-05")
+    assert (r05.outcome, r05.detail) == ("UNKNOWN", "Kenntnisstufe fehlt im Profil")
+    assert a.status == "REVIEW_REQUIRED"
+
+
+async def test_note_decisions_do_not_reconfirm_an_outdated_profile(core):
+    """Eine Notiz bestätigt nur die entschiedenen Felder. V-02 verlangt die Gesamtbestätigung im Profileditor –
+    sonst würde ein veraltetes Profil „aufgefrischt“, obwohl alle Vorschläge abgelehnt wurden."""
+    session = await core.sessions.start(client_id="2048", advisor_id="B-001", planned_amount_eur=None)
+    before, _ = await core.profiling.validated("2048")
+    ext = await core.profiling.record_extraction(client_id="2048", session_id=session.id, note=NOTE,
+                                                 fields=[ExtractedField(**f) for f in GOLDEN_FIELDS],
+                                                 not_mentioned=[], extracted_by={})
+    result = await core.profiling.decide(ext.id, [FieldDecision(change_id=c.change_id, action="REJECT")
+                                                  for c in ext.pending], "B-001")
+    assert result.profile.version == before.version + 1
+    assert (result.profile.confirmed_at, result.profile.confirmed_by) == (before.confirmed_at, before.confirmed_by)
+    _, report = await core.profiling.validated("2048")
+    assert next(f for f in report.findings if f.check_id == "V-02").severity == "ERROR"
+
+
+async def test_approving_advisor_comes_from_the_session(core):
+    session = await core.sessions.start(client_id="1024", advisor_id="B-001", planned_amount_eur=None)
+    assert await core.sessions.advisor_for(session.id) == "B-001"
+    assert await core.sessions.advisor_for(session.id, "B-001") == "B-001"
+    with pytest.raises(Forbidden):
+        await core.sessions.advisor_for(session.id, "B-999")
+    with pytest.raises(InvariantViolation):
+        await core.sessions.advisor_for(None)
