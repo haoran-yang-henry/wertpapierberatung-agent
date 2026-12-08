@@ -146,6 +146,12 @@ class InvariantViolation(DomainError):
     status, code, title = 409, "invariant-violation", "Fachliche Vorbedingung verletzt"
 
 
+class Forbidden(DomainError):
+    """Der Aufrufer darf diese Entscheidung nicht treffen (z. B. Berater gehört nicht zur Sitzung)."""
+
+    status, code, title = 403, "forbidden", "Nicht berechtigt"
+
+
 class PolicyViolation(DomainError):
     """Ein Inhalt verletzt eine Richtlinie (z. B. Ausgabe-Guards G-01…G-05)."""
 

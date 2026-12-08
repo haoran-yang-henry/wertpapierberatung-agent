@@ -62,7 +62,8 @@ def fit_score(product: Product, *, client_risk_class: str, sustainability_min_pc
     esg = min(Decimal(1), share / (2 * max(pref, D(p["esg_pref_floor_pct"]))))
     risk = Decimal(1) - D(p["risk_step"]) * (risk_index(client_risk_class) - risk_index(product.risk_class or "E"))
     risk = max(Decimal(0), min(Decimal(1), risk))
-    cost = Decimal(1) - min(Decimal(1), (product.ongoing_costs_pct or D(p["cost_cap_pct"])) / D(p["cost_cap_pct"]))
+    costs = product.ongoing_costs_pct if product.ongoing_costs_pct is not None else D(p["cost_cap_pct"])  # fehlt → Obergrenze
+    cost = Decimal(1) - min(Decimal(1), costs / D(p["cost_cap_pct"]))
     if not requested_themes:
         themes = D(p["themes_none_requested"])
     else:

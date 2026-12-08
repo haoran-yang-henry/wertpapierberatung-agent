@@ -31,7 +31,7 @@ class TemplateIn(BaseModel):
 
 
 class ConfirmIn(BaseModel):
-    advisor_id: str
+    advisor_id: str | None = None  # optional: maßgeblich ist der Berater der Sitzung, Abweichung → 403
     selections: list[Selection]
 
 
@@ -74,7 +74,9 @@ async def attach_template(recommendation_id: str, body: TemplateIn, c: C) -> Rec
 @router.post("/recommendations/{recommendation_id}/confirm", response_model=Recommendation)
 async def confirm(recommendation_id: str, body: ConfirmIn, c: C) -> Recommendation:
     """Nachprüfung je Position mit konkretem Betrag + Portfolioprüfung R-03P."""
-    return await c.recommendations.confirm(recommendation_id, body.selections, body.advisor_id)
+    rec = await c.recommendations.get(recommendation_id)
+    advisor_id = await c.sessions.advisor_for(rec.session_id, body.advisor_id)
+    return await c.recommendations.confirm(recommendation_id, body.selections, advisor_id)
 
 
 @router.post("/products/search")

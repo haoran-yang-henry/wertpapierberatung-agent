@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi.sse import ServerSentEvent
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.graph import END
 from langgraph.types import Command
 
 from advisory_agent import tracing
@@ -27,6 +28,13 @@ TRACE_FIELDS = {
     "step_started": ("step_id", "node", "label", "component"),
     "step_completed": ("step_id", "node", "label", "component", "duration_ms", "data_ref"),
 }
+
+RETRYABLE_STATUS = frozenset({408, 425, 429})
+
+
+def rejected_by_core(e: Exception) -> bool:
+    """Fachliche Ablehnung (4xx außer Zeitüberschreitung/Drosselung): Eine Wiederholung ändert nichts."""
+    return isinstance(e, CoreError) and 400 <= e.status < 500 and e.status not in RETRYABLE_STATUS
 
 
 def turn_input(payload: dict[str, Any] | Command | None) -> dict[str, Any]:
@@ -103,6 +111,19 @@ class AgentRunner:
                 "messages": [HumanMessage(content=text or ("Gesprächsnotiz auswerten" if attachment else ""))],
                 "attachment": attachment, "input_redactions": redactions}
 
+    async def close_rejected_run(self, session_id: str) -> bool:
+        """Offene Knoten verwerfen, nachdem der Core einen Schritt fachlich abgelehnt hat (4xx).
+
+        „Fortsetzen“ bekäme dieselbe gespeicherte Ablehnung zurück (gleicher Idempotency-Key), neue Nachrichten wären
+        wegen der offenen Knoten gesperrt – die Sitzung säße fest. Der Core hat nichts geändert, also ist nichts
+        nachzutragen. Bereits beendete parallele Zweige (z. B. andere Produktprüfungen) übernimmt LangGraph."""
+        try:
+            await self.graph.aupdate_state({"configurable": {"thread_id": session_id}}, None, as_node=END)
+        except Exception:  # noqa: BLE001
+            log.exception("Offene Knoten nach Ablehnung durch den Core nicht verworfen")
+            return False
+        return True
+
     async def run(self, session_id: str, payload: dict[str, Any] | Command | None,
                   run_id: str | None = None) -> AsyncIterator[ServerSentEvent]:
         """payload: neue Nachricht, ``Command(resume=…)`` nach HITL oder ``None`` = ab letztem Checkpoint fortsetzen."""
@@ -149,10 +170,13 @@ class AgentRunner:
                 status = "FAILED"
                 problem = getattr(e, "problem", None) or {}
                 record.error = problem.get("detail") or f"{type(e).__name__}: {e}"
+                closed = rejected_by_core(e) and await self.close_rejected_run(session_id)
                 yield ServerSentEvent(event="error", data={
                     "type": "https://advisory.example/problems/agent-error", "title": "Agent-Fehler",
                     "status": getattr(e, "status", 500), "detail": problem.get("detail") or "Der Lauf wurde beendet.",
-                    **problem})
+                    **problem, "recoverable": not closed,
+                    **({"detail": f"{problem.get('detail') or 'Abgelehnt'} – der Schritt wurde nicht ausgeführt; "
+                                  "neue Anfragen sind möglich."} if closed else {})})
             if record.interrupts and status == "COMPLETED":
                 status = "INTERRUPTED"
             turn.finish(status=status, output=record.output(), error=record.error,

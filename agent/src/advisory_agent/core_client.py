@@ -105,9 +105,10 @@ class CoreClient:
     async def extraction(self, extraction_id: str) -> dict[str, Any]:
         return await self._call("GET", f"/profiles/extractions/{extraction_id}")
 
-    async def decide_extraction(self, extraction_id: str, advisor_id: str, decisions: list[dict[str, Any]]) -> dict[str, Any]:
+    async def decide_extraction(self, extraction_id: str, decisions: list[dict[str, Any]]) -> dict[str, Any]:
+        """Der Core ordnet die Entscheidung dem Berater der Sitzung zu (keine Berater-ID im Body)."""
         return await self._call("POST", f"/profiles/extractions/{extraction_id}/decision", idempotent="position",
-                                json={"advisor_id": advisor_id, "decisions": decisions})
+                                json={"decisions": decisions})
 
     # Katalog / F02
     async def products(self) -> list[dict[str, Any]]:
@@ -155,9 +156,10 @@ class CoreClient:
         return await self._call("POST", f"/recommendations/{recommendation_id}/explanation/template",
                                 idempotent="position", json={"reason": reason})
 
-    async def confirm(self, recommendation_id: str, advisor_id: str, selections: list[dict[str, Any]]) -> dict[str, Any]:
+    async def confirm(self, recommendation_id: str, selections: list[dict[str, Any]]) -> dict[str, Any]:
+        """Der Core ordnet die Bestätigung dem Berater der Sitzung zu (keine Berater-ID im Body)."""
         return await self._call("POST", f"/recommendations/{recommendation_id}/confirm", idempotent="position",
-                                json={"advisor_id": advisor_id, "selections": selections})
+                                json={"selections": selections})
 
     # Audit
     async def agent_event(self, event_type: str, session_id: str | None, payload: dict[str, Any]) -> dict[str, Any]:

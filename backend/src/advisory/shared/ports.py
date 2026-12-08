@@ -14,7 +14,9 @@ class DocumentStore(Protocol):
                      session_id: str | None = None) -> None:
         """Legt ein neues Aggregat an. Existiert (kind, id) schon → InvariantViolation (optimistische Sperre)."""
 
-    async def update(self, kind: str, id: str, doc: dict[str, Any]) -> None: ...
+    async def update(self, kind: str, id: str, doc: dict[str, Any], *, expect: dict[str, Any] | None = None) -> None:
+        """``expect``: Felder, die das gespeicherte Dokument noch haben muss (optimistische Sperre), sonst 409."""
+        ...
 
     async def get(self, kind: str, id: str) -> dict[str, Any] | None: ...
 

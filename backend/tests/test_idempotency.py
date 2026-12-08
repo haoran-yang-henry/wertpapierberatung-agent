@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import httpx
+import pytest
 
 from advisory.config import Settings
 from advisory.container import build_container
@@ -86,3 +87,17 @@ async def test_dev_reset_is_forbidden_in_prod():
         app = create_app(container=container)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://core") as http:
             assert (await http.post("/api/v1/dev/reset")).status_code == expected, env
+
+
+
+async def test_conditional_update_refuses_a_changed_document():
+    from advisory.infrastructure.stores import MemoryDocumentStore
+    from advisory.shared.kernel import InvariantViolation, NotFound
+
+    store = MemoryDocumentStore()
+    await store.insert("recommendation", "rec-1", {"status": "PROPOSED"})
+    await store.update("recommendation", "rec-1", {"status": "CONFIRMED"}, expect={"status": "PROPOSED"})
+    with pytest.raises(InvariantViolation):
+        await store.update("recommendation", "rec-1", {"status": "CONFIRMED", "x": 1}, expect={"status": "PROPOSED"})
+    with pytest.raises(NotFound):
+        await store.update("recommendation", "rec-2", {}, expect={"status": "PROPOSED"})
