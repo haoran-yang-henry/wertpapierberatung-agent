@@ -4,32 +4,46 @@
       "id": "advisory-core",
       "name": "Advisory Core",
       "description": "Lese-Tools der Core-API: Profil, Prüfergebnis, Empfehlung, Regelwerk, Regelwerk- und Produktsuche",
+      "description_en": "Read tools of the Core API: profile, assessment, recommendation, rulebook, regulation and product search",
       "status": "active"
     },
     {
       "id": "dms",
       "name": "Dokumentenmanagement",
-      "description": "Gesprächsprotokolle und Beratungsdokumente, lesend"
+      "name_en": "Document management",
+      "description": "Gesprächsprotokolle und Beratungsdokumente, lesend",
+      "description_en": "Conversation records and advisory documents, read-only"
     },
     {
       "id": "research",
       "name": "Research und Hausmeinung",
-      "description": "Publikationen des Hauses für Rückfragen, mit Quelle und Datum"
+      "name_en": "Research and house view",
+      "description": "Publikationen des Hauses für Rückfragen, mit Quelle und Datum",
+      "description_en": "In-house research publications for questions, with source and date"
     },
     {
       "id": "marktdaten",
       "name": "Marktdaten (extern)",
-      "description": "Kurse und Kennzahlen eines Datenanbieters, als extern gekennzeichnet und nie Grundlage der Eignungsprüfung"
+      "name_en": "Market data (external)",
+      "description": "Kurse und Kennzahlen eines Datenanbieters, als extern gekennzeichnet und nie Grundlage der Eignungsprüfung",
+      "description_en": "Prices and key figures from a data vendor, marked as external and never a basis for the suitability check"
     }
   ],
   "plugins": [
     {
       "id": "beratungsdokumentation",
       "name": "Beratungsdokumentation",
+      "name_en": "Advice documentation",
       "version": "0.1.0",
       "description": "Entwurf der Geeignetheitserklärung aus geprüften Fakten der Sitzung; Ablage im DMS erst nach Freigabe durch den Berater",
-      "mcp_servers": ["advisory-core", "dms"],
-      "skills": ["geeignetheitserklaerung"]
+      "description_en": "Draft of the suitability statement from checked facts of the session; filed in the DMS only after the advisor approves",
+      "mcp_servers": [
+        "advisory-core",
+        "dms"
+      ],
+      "skills": [
+        "geeignetheitserklaerung"
+      ]
     }
   ]
 }

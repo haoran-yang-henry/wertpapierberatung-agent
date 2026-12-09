@@ -15,7 +15,7 @@ test("advisor can edit, confirm a selection and start a clean session", async ({
   const sessionId = page.locator("#sessionId");
   await expect(checklist).toContainText("Gültig");
   await expect(quick).toHaveText(["Welche Produkte passen?", "Welche Regeln gelten für diese Beratung?",
-    "Prüfe die Geeignetheit von Aktien-ETF.", "Was bedeutet Risikoklasse C?"]);
+    "Prüfe die Geeignetheit von …", "Was bedeutet Risikoklasse C?"]);
   const session = await sessionId.textContent();
   await expect(page.getByText("Gesprächsnotiz", { exact: true })).toHaveCount(0);
   await expect(page.locator("#profileCard")).not.toContainText("V-01");
@@ -31,7 +31,8 @@ test("advisor can edit, confirm a selection and start a clean session", async ({
   await expect(page.locator(".fitnum")).toHaveText(["Fit 0,805", "Fit 0,530"]);
   // Nach der Empfehlung schlagen die Chips Folgefragen zum Ergebnis vor
   await expect(quick).toHaveText(["Vergleiche Nachhaltigkeitsfonds A und Mischfonds B.",
-    "Warum ist Technologie-ETF C nicht geeignet?", "Auswahl erfassen …", "Welche Regeln gelten für diese Beratung?"]);
+    "Warum ist Technologie-ETF C nicht geeignet?", "Auswahl erfassen …", "Prüfe die Geeignetheit von …",
+    "Welche Regeln gelten für diese Beratung?"]);
   await quick.filter({ hasText: "Auswahl erfassen" }).click();
   await expect(chat).toHaveValue("25.000 € in Nachhaltigkeitsfonds A, 25.000 € in Mischfonds B");
   await chat.fill("");

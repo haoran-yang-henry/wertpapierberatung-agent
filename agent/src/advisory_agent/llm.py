@@ -19,6 +19,7 @@ from langchain_core.runnables import Runnable
 from pydantic import BaseModel, ConfigDict
 
 from advisory_agent.config import AgentSettings
+from advisory_agent.i18n import tr
 
 PROMPTS = Path(__file__).parent / "prompts"
 
@@ -37,7 +38,7 @@ TASKS: dict[str, TaskSpec] = {
     "extraction": TaskSpec("claude-sonnet-5-5", "medium", 8000, "extraction@1", "extract-profile-fields"),
     "explanation": TaskSpec("claude-sonnet-5-5", "low", 3000, "explanation@1", "write-explanation"),
     "assessment_explanation": TaskSpec("claude-sonnet-5-5", "low", 700, "assessment-explanation@1", "explain-suitability-assessment"),
-    "qa": TaskSpec("claude-sonnet-5-5", "medium", 6000, "qa@2", "answer-question"),
+    "qa": TaskSpec("claude-sonnet-5-5", "medium", 6000, "qa@3", "answer-question"),
 }
 # Adaptives Thinking mit Zusammenfassung: Ohne "display" liefern die Modelle leere Thinking-Blöcke – dann fehlt im
 # Trace, warum das Modell so entschieden hat. Abgerechnet wird das volle Thinking unabhängig von der Anzeige.
@@ -132,22 +133,32 @@ def parse_structured(message: BaseMessage, schema: type[M]) -> M:
 
 
 # =========================================================================== Offline-Fallbacks (deterministisch)
+# Regeln für Deutsch und Englisch: Die Oberfläche sendet Vorschläge in der gewählten Sprache.
 
 _AMOUNT = r"(\d{1,3}(?:\.\d{3})+|\d+(?:,\d+)?)\s*(tsd\.?|k)?\s*(?:€|eur(?:o)?)?"
+_AMOUNT_EN = r"(?:€|eur(?:o)?\s)\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(k)?"  # €25,000 · EUR 25000 · €25k
+_THEMES = {"klima": "Klima", "climate": "Klima", "technologie": "Technologie", "technology": "Technologie",
+           "gesundheit": "Gesundheit", "health": "Gesundheit", "wasser": "Wasser", "water": "Wasser"}
 
 
 def is_greeting(text: str) -> bool:
-    return bool(re.fullmatch(r"(?:hallo|hi|hey|guten (?:morgen|tag|abend)|servus)[!.?\s]*", text.strip(), re.IGNORECASE))
+    return bool(re.fullmatch(r"(?:hallo|hi|hey|hello|guten (?:morgen|tag|abend)|good (?:morning|afternoon|evening)|servus)"
+                             r"[!.?\s]*", text.strip(), re.IGNORECASE))
 
 
 def is_assessment_request(text: str) -> bool:
-    return bool(re.match(r"(?:bitte\s+)?(?:prüf(?:e|en\s+sie)?\b|geeignetheit(?:sprüfung)?\s+für\b)", text.strip(), re.IGNORECASE))
+    return bool(re.match(r"(?:bitte\s+)?(?:prüf(?:e|en\s+sie)?\b|geeignetheit(?:sprüfung)?\s+für\b)"
+                         r"|(?:please\s+)?(?:check|assess)\b|suitability\s+(?:check\s+)?(?:of|for)\b",
+                         text.strip(), re.IGNORECASE))
 
 
 _RECOMMEND_REQUEST = re.compile(
     r"(?:bitte\s+)?(?:eine\s+)?empfehlung"
     r"|(?:welche|was\s+für)\s+(?:anlage)?produkte\s+(?:passen|sind\s+geeignet|kommen\s+in\s+frage)"
-    r"(?:\s+(?:zum|für\s+den)\s+kunden)?", re.IGNORECASE)
+    r"(?:\s+(?:zum|für\s+den)\s+kunden)?"
+    r"|(?:please\s+)?(?:a\s+)?recommendation(?:\s+please)?"
+    r"|(?:which|what)\s+(?:investment\s+)?products\s+(?:fit|are\s+suitable|suit)(?:\s+(?:for\s+)?the\s+client)?",
+    re.IGNORECASE)
 
 
 def is_recommendation_request(text: str) -> bool:
@@ -156,34 +167,49 @@ def is_recommendation_request(text: str) -> bool:
     return bool(_RECOMMEND_REQUEST.fullmatch(re.sub(r"\s+", " ", text).strip(" .!?")))
 
 
-def keyword_route(text: str) -> RouterDecision:
+def _selections(t: str) -> list[SelectionItem]:
+    """Beträge mit Produkt: „30.000 € in Fonds A“ bzw. „€30,000 in Fonds A“ (englische Schreibweise zuerst, sonst
+    läse das deutsche Muster „30,000“ als 30 mit Nachkommastellen)."""
+    tail = r"\s+(?:in|into|für|for|auf)\s+(?:den |die |das |the )?([^,;]+?)(?=,|;|\bund\b|\band\b|$)"
+    english = re.findall(_AMOUNT_EN + tail, t)
+    found = english or re.findall(_AMOUNT + tail, t)
+    items = []
+    for amount, suffix, ref in found:
+        number = amount.replace(",", "") if english else amount.replace(".", "").replace(",", ".")
+        items.append(SelectionItem(product_ref=ref.strip(" .!?"), amount_eur=float(number) * (1000 if suffix else 1)))
+    return items
+
+
+def keyword_route(text: str, lang: str | None = "de") -> RouterDecision:
     t = text.lower()
     if is_assessment_request(text):
         return RouterDecision(intent="ASSESS", confidence=0.9, themes=[], product_refs=[text], selections=[],
-                              reason="Einzelprodukt prüfen")
-    sel = re.findall(_AMOUNT + r"\s+(?:in|für|auf)\s+(?:den |die |das )?([^,;]+?)(?=,|;|\bund\b|$)", t)
-    if sel:
-        items = []
-        for amount, suffix, ref in sel:
-            value = float(amount.replace(".", "").replace(",", "."))
-            items.append(SelectionItem(product_ref=ref.strip(" .!?"), amount_eur=value * (1000 if suffix else 1)))
-        return RouterDecision(intent="SELECT", confidence=0.8, themes=[], product_refs=[], selections=items,
-                              reason="Auswahl mit Beträgen erkannt (Schlüsselwort-Routing)")
-    themes = [th for th in ("Klima", "Technologie", "Gesundheit", "Wasser") if th.lower() in t]
-    if re.search(r"\b(warum|wieso|weshalb|was sagt|was bedeutet|was heißt|erkläre|erklär|welche regel|begründ|vergleich|unterschied)"
+                              reason=tr(lang, "Einzelprodukt prüfen", "Check a single product"))
+    if sel := _selections(t):
+        return RouterDecision(intent="SELECT", confidence=0.8, themes=[], product_refs=[], selections=sel,
+                              reason=tr(lang, "Auswahl mit Beträgen erkannt (Schlüsselwort-Routing)",
+                                        "Selection with amounts recognised (keyword routing)"))
+    themes = list(dict.fromkeys(theme for word, theme in _THEMES.items() if word in t))
+    if re.search(r"\b(warum|wieso|weshalb|was sagt|was bedeutet|was heißt|erkläre|erklär|welche regel|begründ|vergleich|unterschied"
+                 r"|why|what does|what is|what's|explain|which rule|compare|difference)"
                  r"|art\.\s*\d|§", t):
         # „Vergleiche A und B“: jede Nennung einzeln auflösen; Teile ohne Produkt bleiben bei Rückfragen folgenlos
-        refs = [part.strip() for part in re.split(r",|;|\s+und\s+", text) if part.strip()]
+        refs = [part.strip() for part in re.split(r",|;|\s+und\s+|\s+and\s+", text) if part.strip()]
         return RouterDecision(intent="QUESTION", confidence=0.75, themes=[], product_refs=refs, selections=[],
-                              reason="Rückfrage erkannt (Schlüsselwort-Routing)")
-    if re.search(r"passen|geeignet|empfehl|vorschlag|welche (anlage)?produkte|anlageprodukte|was kommt in frage", t):
+                              reason=tr(lang, "Rückfrage erkannt (Schlüsselwort-Routing)",
+                                        "Question recognised (keyword routing)"))
+    if re.search(r"passen|geeignet|empfehl|vorschlag|welche (anlage)?produkte|anlageprodukte|was kommt in frage"
+                 r"|\bfit\b|suitable|recommend|suggest|which (?:investment )?products|investment products", t):
         return RouterDecision(intent="RECOMMEND", confidence=0.8, themes=themes, product_refs=[], selections=[],
-                              reason="Bitte um Empfehlung erkannt (Schlüsselwort-Routing)")
-    if re.search(r"notiz|gesprächsnotiz|auswerten", t):
+                              reason=tr(lang, "Bitte um Empfehlung erkannt (Schlüsselwort-Routing)",
+                                        "Request for a recommendation recognised (keyword routing)"))
+    if re.search(r"notiz|gesprächsnotiz|auswerten|\bnote\b|analy[sz]e the", t):
         return RouterDecision(intent="EXTRACT_PROFILE", confidence=0.7, themes=[], product_refs=[], selections=[],
-                              reason="Notizauswertung erkannt (Schlüsselwort-Routing)")
+                              reason=tr(lang, "Notizauswertung erkannt (Schlüsselwort-Routing)",
+                                        "Note analysis recognised (keyword routing)"))
     return RouterDecision(intent="OUT_OF_SCOPE", confidence=0.4, themes=[], product_refs=[], selections=[],
-                          reason="Kein unterstütztes Anliegen erkannt (Schlüsselwort-Routing)")
+                          reason=tr(lang, "Kein unterstütztes Anliegen erkannt (Schlüsselwort-Routing)",
+                                    "No supported request recognised (keyword routing)"))
 
 
 def _sentence_with(note: str, pattern: str) -> tuple[str, int] | None:

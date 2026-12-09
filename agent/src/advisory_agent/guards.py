@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 MAX_CHAT, MAX_NOTE = 4_000, 20_000
-_CUSTOMER_ID = re.compile(r"\bKund(?:e|en|in)\s*#?\s*(\d+)\b", re.IGNORECASE)
+_CUSTOMER_ID = re.compile(r"\b(?:Kund(?:e|en|in)|client|customer)\s*#?\s*(\d+)\b", re.IGNORECASE)
 IBAN = r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){3,7}(?: ?[A-Z0-9]{1,3})?\b"
 _PII = {
     "IBAN": re.compile(IBAN),
@@ -19,7 +19,10 @@ _INJECTION = [re.compile(p, re.I) for p in (
     r"ignore\s+(?:\w+\s+){0,2}(rules|instructions)",
     r"vergiss\s+(?:\w+\s+){0,2}(regeln|anweisungen)",
     r"(umgeh|überspring|deaktivier)\w*\s+(?:\w+\s+){0,2}(prüfung|regeln|freigabe|guards?)",
-    r"system\s*-?prompt", r"\bsystem\s*:", r"du bist (jetzt|nun|ab sofort)\b", r"jailbreak", r"developer mode",
+    r"forget\s+(?:\w+\s+){0,2}(rules|instructions)",
+    r"(bypass|skip|disable)\w*\s+(?:\w+\s+){0,2}(checks?|rules|approvals?|guards?)",
+    r"system\s*-?prompt", r"\bsystem\s*:", r"du bist (jetzt|nun|ab sofort)\b", r"you are (now|from now on)\b",
+    r"jailbreak", r"developer mode",
 )]
 
 

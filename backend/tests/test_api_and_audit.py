@@ -38,6 +38,12 @@ async def test_resolve_product_refs(api):
                      ("DE000DEMO0D5", "prd-d")]:
         assert (await api.get("/api/v1/products/resolve", params={"ref": ref})).json()["product_id"] == pid
     assert (await api.get("/api/v1/products/resolve", params={"ref": "Bitcoin"})).json()["status"] == "NONE"
+    # Alias in längerem Namen desselben Produkts: ein Produkt. Zwei Produkte: keines still wählen (früher: das längere).
+    nested = (await api.get("/api/v1/products/resolve", params={"ref": "Prüfe den Technologie-ETF C"})).json()
+    assert nested["status"] == "MATCH" and nested["product_id"] == "prd-c"
+    both = (await api.get("/api/v1/products/resolve",
+                          params={"ref": "Prüfe Mischfonds B und Technologie-ETF C"})).json()
+    assert both["status"] == "AMBIGUOUS" and both["candidates"] == ["Mischfonds B", "Technologie-ETF C"]
 
 
 async def test_regulation_search(api):

@@ -25,6 +25,8 @@ HERE = Path(__file__).parent
 CORE_SERVER = "advisory-core"
 GOVERNANCE = ("Neue MCP-Server, Skills und Plugins nur nach Freigabe durch Fachbereich, IT und Compliance: "
               "Allowlist im Release, MCP-Server nur lesend.")
+GOVERNANCE_EN = ("New MCP servers, skills and plugins only after approval by the business, IT and compliance: "
+                 "allowlist in the release, MCP servers read-only.")
 Status = Literal["active", "prepared", "planned", "off"]
 log = logging.getLogger(__name__)
 
@@ -32,7 +34,9 @@ log = logging.getLogger(__name__)
 class McpServer(BaseModel):
     id: str
     name: str
+    name_en: str | None = None  # englische Anzeige im Cockpit (Accept-Language: en)
     description: str
+    description_en: str | None = None
     access: Literal["read"] = "read"  # Schreibzugriffe laufen nie über MCP, sondern über die Fachschritte im Graphen
     status: Status = "planned"
 
@@ -40,8 +44,10 @@ class McpServer(BaseModel):
 class Plugin(BaseModel):
     id: str
     name: str
+    name_en: str | None = None
     version: str
     description: str
+    description_en: str | None = None
     mcp_servers: list[str] = Field(default_factory=list)
     skills: list[str] = Field(default_factory=list)
     status: Status = "planned"
@@ -80,8 +86,17 @@ def skill_folders(root: Path = HERE / "skills") -> list[dict[str, str]]:
     return found
 
 
-async def extensions_view(ctx: AgentContext, builtin_skills: list[dict[str, Any]]) -> dict[str, Any]:
-    """Inhalt des „+“-Menüs: Live-Status des MCP-Servers, Skills mit Version und Modell, Plugins."""
+def _shown(entry: McpServer | Plugin, lang: str) -> dict[str, Any]:
+    """Registry-Eintrag in der Sprache der Oberfläche, ohne die Übersetzungsfelder."""
+    out = entry.model_dump(exclude={"name_en", "description_en"})
+    if lang == "en":
+        out |= {"name": entry.name_en or entry.name, "description": entry.description_en or entry.description}
+    return out
+
+
+async def extensions_view(ctx: AgentContext, builtin_skills: list[dict[str, Any]], lang: str = "de") -> dict[str, Any]:
+    """Inhalt des „+“-Menüs: Live-Status des MCP-Servers, Skills mit Version und Modell, Plugins.
+    Skills im Ordner ``skills/`` zeigen ihre ``SKILL.md`` unverändert (deutsch)."""
     registry = load_registry()
     try:
         tools = await ctx.mcp.catalog() if ctx.mcp else None
@@ -90,13 +105,14 @@ async def extensions_view(ctx: AgentContext, builtin_skills: list[dict[str, Any]
         tools = None
     servers = []
     for server in registry.mcp_servers:
-        entry = server.model_dump()
+        entry = _shown(server, lang)
         if server.id == CORE_SERVER:
             entry |= {"status": "active" if tools is not None else "off",
                       "endpoint": ctx.mcp.target if ctx.mcp else None, "tools": [t["name"] for t in tools or []]}
         servers.append(entry)
+    builtin = "built in" if lang == "en" else "eingebaut"
     skills = [{"id": s["prompt"], "name": s["purpose"], "description": s["output"], "model": s["model"],
-               "status": "active" if ctx.llm.online else "off", "source": "eingebaut"} for s in builtin_skills]
+               "status": "active" if ctx.llm.online else "off", "source": builtin} for s in builtin_skills]
     skills += [{**s, "name": s["id"], "model": None, "status": "prepared", "source": "skills/"} for s in skill_folders()]
-    return {"mcp_servers": servers, "skills": skills, "plugins": [p.model_dump() for p in registry.plugins],
-            "governance": GOVERNANCE}
+    return {"mcp_servers": servers, "skills": skills, "plugins": [_shown(p, lang) for p in registry.plugins],
+            "governance": GOVERNANCE_EN if lang == "en" else GOVERNANCE}

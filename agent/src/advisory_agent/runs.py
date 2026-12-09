@@ -112,6 +112,10 @@ class _PgLease:
 
 # =========================================================================== Läufe
 
+# Nach diesen Ereignissen arbeitet der Graph nicht mehr (pausiert oder beendet); es folgen nur noch Audit, Protokoll
+# und die Freigabe der Sperre. Clients dürfen darauf sofort reagieren, z. B. „Bestätigen“ direkt nach dem Interrupt.
+SETTLING = frozenset({"interrupt", "error", "run_completed"})
+
 
 @dataclass
 class Run:
@@ -120,6 +124,7 @@ class Run:
     kind: str  # message | resume | recover
     events: list[ServerSentEvent] = field(default_factory=list)
     status: str | None = None
+    settling: bool = False
     done: bool = False
     _changed: asyncio.Condition = field(default_factory=asyncio.Condition, repr=False)
 
@@ -128,12 +133,17 @@ class Run:
             self.events.append(ServerSentEvent(id=str(len(self.events) + 1), event=ev.event, data=ev.data))
             if ev.event == "run_completed":
                 self.status = ev.data["status"]
+            self.settling = self.settling or ev.event in SETTLING
             self._changed.notify_all()
 
     async def finish(self) -> None:
         async with self._changed:
             self.done = True
             self._changed.notify_all()
+
+    async def wait_done(self) -> None:
+        async with self._changed:
+            await self._changed.wait_for(lambda: self.done)
 
     async def follow(self, after: int = 0) -> AsyncIterator[ServerSentEvent]:
         """Gepufferte Ereignisse ab ``after`` und danach live bis zum Laufende. Abbruch beendet nur das Folgen."""
@@ -157,11 +167,30 @@ Driver = Callable[[str, Any, str], AsyncIterator[ServerSentEvent]]
 
 
 class RunManager:
-    def __init__(self, drive: Driver, lock: SessionLock, transcript: TranscriptStore | None = None) -> None:
+    def __init__(self, drive: Driver, lock: SessionLock, transcript: TranscriptStore | None = None,
+                 settle_timeout: float = 10.0) -> None:
         self._drive, self.lock = drive, lock
         self.transcript: TranscriptStore = transcript or MemoryTranscript()
         self._latest: dict[str, Run] = {}  # letzter Lauf je Sitzung in diesem Prozess
         self._tasks: set[asyncio.Task[None]] = set()
+        self._settle_timeout = settle_timeout
+
+    async def acquire(self, session_id: str) -> Lease:
+        """Sperre der Sitzung. Hat der laufende Lauf schon ``interrupt``, ``error`` oder ``run_completed`` gemeldet,
+        fehlen nur noch Audit, Protokoll und Freigabe: dann auf sein Ende warten statt ``SessionBusy`` (vorher: 409,
+        wenn der Berater direkt nach dem Interrupt bestätigte). Läuft der Graph noch, bleibt es bei ``SessionBusy``.
+        Gilt nur für Läufe dieses Prozesses; einen Lauf in einem anderen Prozess sieht nur die Postgres-Sperre."""
+        try:
+            return await self.lock.acquire(session_id)
+        except SessionBusy:
+            run = self._latest.get(session_id)
+            if run is None or run.done or not run.settling:
+                raise
+        try:
+            await asyncio.wait_for(run.wait_done(), self._settle_timeout)
+        except TimeoutError:
+            raise SessionBusy(session_id) from None
+        return await self.lock.acquire(session_id)
 
     def latest(self, session_id: str) -> Run | None:
         return self._latest.get(session_id)
@@ -172,7 +201,7 @@ class RunManager:
 
     async def start(self, session_id: str, prepare: Callable[[], Awaitable[Any]], *, kind: str) -> Run:
         """Sperre nehmen, Vorbedingungen unter der Sperre prüfen (check-then-act), Lauf im Hintergrund starten."""
-        lease = await self.lock.acquire(session_id)
+        lease = await self.acquire(session_id)
         try:
             payload = await prepare()
         except BaseException:
@@ -216,4 +245,6 @@ class RunManager:
     async def wait_idle(self) -> None:
         """Für Tests: bis alle Läufe dieses Prozesses beendet sind."""
         while self._tasks:
-            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            # asyncio.wait gibt die Schleife frei, damit die Done-Callbacks (discard) laufen. gather endet bei schon
+            # fertigen Tasks sofort, ohne abzugeben – dann leert sich _tasks nie (Endlosschleife).
+            await asyncio.wait(list(self._tasks))

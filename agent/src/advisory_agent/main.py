@@ -28,6 +28,7 @@ from advisory_agent.graph.build import build_graph, routing_functions
 from advisory_agent.graph.state import AgentContext
 from advisory_agent.graph.topology import graph_view
 from advisory_agent.guards import MAX_CHAT, MAX_NOTE, mask_trace
+from advisory_agent.i18n import Lang, negotiate
 from advisory_agent.llm import TASKS, LLMGateway
 from advisory_agent.mcp_tools import McpToolbox
 from advisory_agent.runner import AgentRunner
@@ -54,6 +55,33 @@ def get_runs(request: Request) -> RunManager:
 Runs = Annotated[RunManager, Depends(get_runs)]
 
 
+def request_lang(accept_language: Annotated[str | None, Header()] = None) -> Lang:
+    """Sprache der Oberfläche (``Accept-Language: de|en``); ohne Angabe Deutsch."""
+    return negotiate(accept_language)
+
+
+RequestLang = Annotated[Lang, Depends(request_lang)]
+
+# Ablehnungen des Agenten (HTTPException) auf Englisch; Problem-Antworten des Core bleiben unverändert (deutsch).
+HTTP_EN = {
+    "Gesprächsnotiz muss Text enthalten": "The conversation note must contain text",
+    "Nachricht oder Gesprächsnotiz überschreitet die zulässige Länge":
+        "The message or conversation note exceeds the permitted length",
+    "Bitte zuerst die offene Bestätigung abschließen": "Please complete the open confirmation first",
+    "Der letzte Lauf wurde unterbrochen – bitte zuerst fortsetzen": "The last run was interrupted – please resume it first",
+    "Keine offene Bestätigung in dieser Sitzung": "There is no open confirmation in this session",
+    "Diese Bestätigung ist nicht mehr offen": "This confirmation is no longer open",
+    "Ungültige Entscheidung für diese Bestätigung": "Invalid decision for this confirmation",
+    "In dieser Sitzung läuft bereits eine Anfrage": "A request is already running in this session",
+    "Kein unterbrochener Lauf in dieser Sitzung": "There is no interrupted run in this session",
+    "Lauf in diesem Prozess nicht bekannt – bitte den Sitzungsstand neu laden":
+        "Run not known in this process – please reload the session state",
+    "Bitte zuerst den offenen Lauf abschließen oder eine neue Sitzung öffnen":
+        "Please finish the open run first or open a new session",
+    "Datensatz wurde in dieser Sitzung nicht gefunden": "Record not found in this session",
+}
+
+
 class SessionIn(BaseModel):
     client_id: str = "1024"
     planned_amount_eur: float | None = 50000
@@ -68,13 +96,13 @@ class MessageIn(BaseModel):
     attachment: dict[str, Any] | None = None
 
 
-async def message_payload(session_id: str, body: MessageIn, r: Runner) -> dict[str, Any]:
+async def message_payload(session_id: str, body: MessageIn, r: Runner, lang: Lang = "de") -> dict[str, Any]:
     note = (body.attachment or {}).get("text")
     if note is not None and not isinstance(note, str):
         raise HTTPException(422, "Gesprächsnotiz muss Text enthalten")
     if len(body.text) > MAX_CHAT or len(note or "") > MAX_NOTE:
         raise HTTPException(413, "Nachricht oder Gesprächsnotiz überschreitet die zulässige Länge")
-    payload = await r.message_input(session_id, body.text, body.attachment)
+    payload = await r.message_input(session_id, body.text, body.attachment, lang)
     snapshot = await r.snapshot(session_id)
     if snapshot["interrupts"]:
         raise HTTPException(409, "Bitte zuerst die offene Bestätigung abschließen")
@@ -89,7 +117,7 @@ async def message_payload(session_id: str, body: MessageIn, r: Runner) -> dict[s
     return payload
 
 
-async def resume_payload(session_id: str, body: dict[str, Any], r: Runner) -> Command:
+async def resume_payload(session_id: str, body: dict[str, Any], r: Runner, lang: Lang = "de") -> Command:
     await r.ctx.core.session(session_id)
     interrupts = (await r.snapshot(session_id))["interrupts"]
     if not interrupts:
@@ -102,7 +130,8 @@ async def resume_payload(session_id: str, body: dict[str, Any], r: Runner) -> Co
     if body.get("decision") not in allowed:
         raise HTTPException(422, "Ungültige Entscheidung für diese Bestätigung")
     decision = mask_trace(data={key: value for key, value in body.items() if key != "interrupt_id"})
-    return Command(resume={interrupt_id: decision})
+    # Die Fortsetzung antwortet in der aktuellen Sprache der Oberfläche, auch wenn der Turn in der anderen begann.
+    return Command(resume={interrupt_id: decision}, update={"lang": lang})
 
 
 # Läufe starten in Dependencies: Sperre und Vorbedingungen werden geprüft, bevor der SSE-Stream beginnt (409/422
@@ -116,12 +145,12 @@ async def _start(runs: RunManager, session_id: str, prepare: Any, kind: str) -> 
         raise HTTPException(409, "In dieser Sitzung läuft bereits eine Anfrage") from None
 
 
-async def start_message_run(session_id: str, body: MessageIn, r: Runner, runs: Runs) -> Run:
-    return await _start(runs, session_id, lambda: message_payload(session_id, body, r), "message")
+async def start_message_run(session_id: str, body: MessageIn, r: Runner, runs: Runs, lang: RequestLang) -> Run:
+    return await _start(runs, session_id, lambda: message_payload(session_id, body, r, lang), "message")
 
 
-async def start_resume_run(session_id: str, body: dict[str, Any], r: Runner, runs: Runs) -> Run:
-    return await _start(runs, session_id, lambda: resume_payload(session_id, body, r), "resume")
+async def start_resume_run(session_id: str, body: dict[str, Any], r: Runner, runs: Runs, lang: RequestLang) -> Run:
+    return await _start(runs, session_id, lambda: resume_payload(session_id, body, r, lang), "resume")
 
 
 async def start_recover_run(session_id: str, r: Runner, runs: Runs) -> Run:
@@ -195,8 +224,11 @@ def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
-        return JSONResponse({"type": "about:blank", "title": "Agent-Anfrage abgelehnt", "status": exc.status_code,
-                             "detail": exc.detail, "instance": request.url.path}, status_code=exc.status_code,
+        english = negotiate(request.headers.get("accept-language")) == "en"
+        title = "Agent request rejected" if english else "Agent-Anfrage abgelehnt"
+        detail = HTTP_EN.get(exc.detail, exc.detail) if english and isinstance(exc.detail, str) else exc.detail
+        return JSONResponse({"type": "about:blank", "title": title, "status": exc.status_code,
+                             "detail": detail, "instance": request.url.path}, status_code=exc.status_code,
                             headers=exc.headers, media_type="application/problem+json")
 
     @app.get("/agent/config")
@@ -208,23 +240,23 @@ def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None
                 "models": {k: {"model": v.model, "effort": v.effort, "prompt": v.prompt} for k, v in TASKS.items()}}
 
     @app.get("/agent/system")
-    async def system(r: Runner) -> dict[str, Any]:
+    async def system(r: Runner, lang: RequestLang) -> dict[str, Any]:
         """Architekturansicht (Folie 7) mit Live-Status, Lese-Tools im MCP-Format und LLM-Aufgaben."""
-        return await system_view(settings, r.ctx, r.graph)
+        return await system_view(settings, r.ctx, r.graph, lang)
 
     @app.get("/agent/extensions")
-    async def extensions(r: Runner) -> dict[str, Any]:
+    async def extensions(r: Runner, lang: RequestLang) -> dict[str, Any]:
         """Capability Interface für das „+“-Menü: MCP-Server (live), Skills, Plugins – mit Freigabestatus."""
-        return await extensions_view(r.ctx, skill_catalog())
+        return await extensions_view(r.ctx, skill_catalog(lang), lang)
 
     @app.get("/agent/profile/options")
     async def profile_options(r: Runner) -> dict[str, list[str]]:
         return await r.ctx.core.profile_options()
 
     @app.get("/agent/graph")
-    async def graph(r: Runner) -> dict[str, Any]:
+    async def graph(r: Runner, lang: RequestLang) -> dict[str, Any]:
         """Topologie des kompilierten Graphen mit Fachzuordnung (Cockpit-Ansicht) und Mermaid-Quelltext."""
-        return {**graph_view(r.graph), "mermaid": r.graph.get_graph().draw_mermaid()}
+        return {**graph_view(r.graph, lang), "mermaid": r.graph.get_graph().draw_mermaid()}
 
     @app.get("/agent/clients")
     async def clients(r: Runner) -> list[dict[str, Any]]:
@@ -303,7 +335,7 @@ def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None
     async def idle_session(session_id: str, r: AgentRunner, runs: RunManager) -> AsyncIterator[dict[str, Any]]:
         """Profil und Anlagebetrag nur ändern, wenn kein Lauf aktiv oder offen ist: Der Graph liest beides je Turn neu."""
         try:
-            lease = await runs.lock.acquire(session_id)
+            lease = await runs.acquire(session_id)
         except SessionBusy:
             raise HTTPException(409, "In dieser Sitzung läuft bereits eine Anfrage") from None
         try:

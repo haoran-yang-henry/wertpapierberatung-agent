@@ -174,7 +174,7 @@ async def test_question_does_not_create_assessment_or_read_another_customer(runn
     assert not (await runner.snapshot(sid))["values"].get("assessments")
     assert "R-01" not in result(ev, "answer")["text"]
     ev = await collect(runner, sid, await runner.message_input(sid, "Was steht im Profil von Kunde 2048?", None))
-    assert "aktuellen Kunden" in result(ev, "answer")["text"]
+    assert "gilt nur für Kunde 1024" in result(ev, "answer")["text"]
     events = await core_client.audit_events(sid)
     assert not any(e["body"]["event_type"] == "SUITABILITY_ASSESSED" for e in events)
 
@@ -258,3 +258,47 @@ async def test_cancelled_assessment_review_is_audited(runner, core_client):
     assert result(ev, "answer")["text"].startswith("Die Prüfung bleibt ohne Beraterbestätigung")
     decided = [e["body"]["payload"] for e in await core_client.audit_events(sid) if e["body"]["event_type"] == "HITL_DECIDED"]
     assert [(d["kind"], d["decision"]) for d in decided] == [("confirm_assessment", "CANCEL")]
+
+
+CATALOG = ["Nachhaltigkeitsfonds A", "Mischfonds B", "Technologie-ETF C", "Anleihefonds D"]
+
+
+def steps(ev) -> list[str]:
+    return [s["id"] for s in of(ev, "plan")[0]["steps"]]
+
+
+async def test_assessment_without_product_asks_back_with_the_catalog(runner, core_client):
+    """Einzelprüfung ohne Produktname: Die Rückfrage sagt, was fehlt, nennt den Katalog und wiederholt nicht die
+    Nachricht. Jeder Button startet die Prüfung genau dieses Produkts."""
+    sid = await new_session(core_client)
+    text = "Prüfe die Geeignetheit von"
+    ev = await collect(runner, sid, await runner.message_input(sid, text, None))
+    assert steps(ev) == ["out_of_scope", "respond"]
+    answer = result(ev, "answer")["text"]
+    assert answer.startswith("Sie möchten ein einzelnes Produkt prüfen, Ihre Nachricht nennt aber keines.")
+    assert all(name in answer for name in CATALOG) and text not in answer
+    options = result(ev, "clarification")["options"]
+    assert options == [{"label": n, "message": f"Prüfe die Geeignetheit von {n}."} for n in CATALOG]
+
+    ev = await collect(runner, sid, await runner.message_input(sid, options[1]["message"], None))
+    assert of(ev, "interrupt")[0]["product_name"] == "Mischfonds B"
+    assessed = [e for e in await core_client.audit_events(sid) if e["body"]["event_type"] == "SUITABILITY_ASSESSED"]
+    assert len(assessed) == 1  # die Rückfrage selbst prüft nichts
+
+
+async def test_assessment_with_two_products_asks_which_one(runner, core_client):
+    """Zwei Produkte in einer Einzelprüfung: keines still wählen (früher: das mit dem längeren Namen)."""
+    sid = await new_session(core_client)
+    ev = await collect(runner, sid, await runner.message_input(sid, "Prüfe Mischfonds B und Technologie-ETF C.", None))
+    assert steps(ev) == ["out_of_scope", "respond"]
+    assert "genau ein Produkt, Ihre Nachricht nennt Mischfonds B und Technologie-ETF C" in result(ev, "answer")["text"]
+    labels = [o if isinstance(o, str) else o["label"] for o in result(ev, "clarification")["options"]]
+    assert labels == ["Mischfonds B", "Technologie-ETF C", "Empfehlung"]
+
+
+async def test_greeting_offers_the_next_steps(runner, core_client):
+    sid = await new_session(core_client)
+    ev = await collect(runner, sid, await runner.message_input(sid, "Hallo", None))
+    assert result(ev, "answer")["text"].startswith("Hallo! Für Kunde 1024 kann ich passende Produkte vorschlagen")
+    labels = [o if isinstance(o, str) else o["label"] for o in result(ev, "clarification")["options"]]
+    assert labels == ["Empfehlung", "Einzelprüfung …", "Frage"]

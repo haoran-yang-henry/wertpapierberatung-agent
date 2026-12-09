@@ -266,3 +266,34 @@ async def test_router_sends_the_prompt_version_the_trace_reports(core_client, mc
     await collect(online, sid, await online.message_input(sid, "Vergleiche Nachhaltigkeitsfonds A und Mischfonds B.", None))
     assert LLMGateway.meta("router")["prompt_version"] == TASKS["router"].prompt == "router@4"
     assert seen["system"] == task_prompt("router") and "Vergleich von Produkten" in seen["system"]
+
+
+async def test_router_cannot_assess_a_product_from_the_history(core_client):
+    """Das LLM übernimmt ein Produkt aus dem Verlauf, obwohl die Nachricht keines nennt (Kunde 2048, Audit #121):
+    keine Prüfung, sondern eine Rückfrage. Steht das Produkt in der Nachricht, läuft die Einzelprüfung."""
+    sid = await new_session(core_client)
+    r = await runner_with(core_client, FakeGateway(decision("ASSESS", refs=["Mischfonds B"])))
+    text = "Welches einzelne Produkt soll ich prüfen? Bitte nennen Sie den Produktnamen."
+    ev = await collect(r, sid, await r.message_input(sid, text, None))
+    assert [s["id"] for s in of(ev, "plan")[0]["steps"]] == ["out_of_scope", "respond"]
+    answer = result(ev, "answer")["text"]
+    assert answer != text and "nennt aber keines" in answer and "Mischfonds B" in answer
+    ev = await collect(r, sid, await r.message_input(sid, "Ist der Mischfonds B für den Kunden geeignet?", None))
+    assert of(ev, "interrupt")[0]["product_name"] == "Mischfonds B"
+
+
+async def test_unknown_product_is_named_in_the_question(core_client):
+    sid = await new_session(core_client)
+    r = await runner_with(core_client, FakeGateway(decision("ASSESS", refs=["Bitcoin-ETF"])))
+    ev = await collect(r, sid, await r.message_input(sid, "Passt der Bitcoin-ETF zum Kunden?", None))
+    answer = result(ev, "answer")["text"]
+    assert answer.startswith("„Bitcoin-ETF“ steht nicht im Produktkatalog. Zur Auswahl: Nachhaltigkeitsfonds A,")
+
+
+async def test_low_confidence_question_names_the_guess(core_client):
+    sid = await new_session(core_client)
+    unsure = RouterDecision(intent="RECOMMEND", confidence=0.4, themes=[], product_refs=[], selections=[], reason="t")
+    r = await runner_with(core_client, FakeGateway(unsure))
+    ev = await collect(r, sid, await r.message_input(sid, "Und sonst so?", None))
+    assert result(ev, "answer")["text"].startswith(
+        "Ich bin nicht sicher, ob Sie eine Empfehlung möchten (Konfidenz 0,40). Für Kunde 1024 kann ich")

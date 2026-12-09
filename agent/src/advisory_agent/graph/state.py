@@ -25,6 +25,7 @@ class AdvisoryState(TypedDict, total=False):
     session_id: str
     client_id: str
     planned_amount_eur: float | None
+    lang: str  # Sprache des Turns (de|en) für Antworten und Schrittbeschriftungen, siehe i18n.py
     messages: Annotated[list[AnyMessage], add_messages]
     attachment: dict[str, Any] | None
     standalone_assessment: dict[str, Any] | None
@@ -60,6 +61,7 @@ class AssessTask(TypedDict):
     client_id: str
     session_id: str
     amount_eur: float | None
+    lang: str
 
 
 @dataclass

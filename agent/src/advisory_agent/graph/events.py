@@ -48,6 +48,34 @@ NODE_META: dict[str, tuple[str, str]] = {
     "profile_blocked": ("Profil unzureichend", "f01"),
     "respond": ("Antwort und Audit", "audit"),
 }
+NODE_EN: dict[str, str] = {
+    "ingest_message": "Check input (PII, injection)",
+    "route_intent": "Detect intent",
+    "load_context": "Load and validate client profile",
+    "plan_assessments": "Check preconditions",
+    "assess_product": "Check suitability",
+    "collect_assessments": "Merge assessment results",
+    "recommend": "Product research and fit score",
+    "explain": "Write rationale",
+    "check_explanation": "Check output guards",
+    "confirm_selection": "Confirm selection (advisor)",
+    "recheck_and_confirm": "Re-check and confirmation",
+    "extract_profile": "Analyse note",
+    "confirm_profile": "Confirm changes (advisor)",
+    "apply_profile_changes": "Create new profile version",
+    "research_assessment": "Research sources on risk and investment horizon",
+    "run_assessment": "Apply suitability rules",
+    "explain_assessment": "Explain assessment result",
+    "confirm_assessment": "Confirm assessment (advisor)",
+    "qa_agent": "Answer question (Q&A agent)",
+    "out_of_scope": "Clarifying question to the advisor",
+    "profile_blocked": "Profile insufficient",
+    "respond": "Answer and audit",
+}
+
+
+def node_label(name: str, lang: str | None = "de") -> str:
+    return NODE_EN[name] if lang == "en" else NODE_META[name][0]
 
 
 def emit(event: str, data: dict[str, Any]) -> None:
@@ -68,12 +96,14 @@ def _write_scope() -> WriteScope | None:
 
 
 def step(name: str) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
-    """Dekorator: step_started/step_completed mit Dauer und Zusammenfassung (`__summary__`, `__ref__` im Update)."""
-    label, component = NODE_META[name]
+    """Dekorator: step_started/step_completed mit Dauer und Zusammenfassung (`__summary__`, `__ref__` im Update).
+    Die Beschriftung folgt der Sprache des Turns (``lang`` im State bzw. in der Send-Nutzlast)."""
+    component = NODE_META[name][1]
 
     def deco(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
         @functools.wraps(fn)
         async def wrapper(state: Any, runtime: Any) -> Any:
+            label = node_label(name, state.get("lang") if isinstance(state, dict) else None)
             base = {"step_id": name, "node": name, "label": label, "component": component}
             if isinstance(state, dict) and "product_id" in state and "messages" not in state:
                 base["step_id"] = f"{name}:{state['product_id']}"
