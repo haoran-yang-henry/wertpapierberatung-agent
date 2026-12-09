@@ -92,8 +92,8 @@ def tech() -> dict[str, str]:
         "run_assessment": "Core F02 · Rule Engine",
         "explain_assessment": f"{_model('assessment_explanation')} · ordnet nur geprüfte Regelaussagen",
         "confirm_assessment": "LangGraph interrupt() · Berater gibt die Prüfung frei",
-        "qa_agent": (f"LangChain create_agent · {_model('qa')} · Tools: Prüfergebnis, Empfehlung, Profil, "
-                     "Regelwerk- und Produktsuche · Zitatprüfung"),
+        "qa_agent": (f"Tool-Loop über MCP (advisory-core) · {_model('qa')} · Lese-Tools: Prüfergebnis, Empfehlung, "
+                     "Profil, Regeln, Regelwerk- und Produktsuche · Zitatprüfung"),
         "respond": "Antwort an den Berater · Audit-Ereignis in der Hash-Kette",
     }
 

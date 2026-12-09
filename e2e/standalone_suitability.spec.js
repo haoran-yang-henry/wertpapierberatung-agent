@@ -14,13 +14,15 @@ test("advisor checks a product against a manually edited customer profile", asyn
   await expect(page.getByRole("button", { name: "PPT-Beispiel" })).toHaveCount(0);
   await expect(page.locator(".topbar")).not.toContainText(/Langfuse|AsyncPostgresSaver|Advisory Core/);
   const previous = await page.locator("#sessionId").textContent();
-  await page.locator("#amountInput").fill("20000");
   await page.getByRole("button", { name: "Neue Sitzung" }).click();
   await expect(page.locator("#sessionId")).not.toHaveText(previous);
   await page.getByRole("button", { name: "Bearbeiten" }).click();
+  await modal.getByLabel("Anlagebetrag (€)").fill("20000");
+  await expect(modal.getByRole("button", { name: "Anlagebetrag übernehmen" })).toBeVisible();  // nur Betrag: keine Version
   await modal.getByLabel("Anlagehorizont (Jahre)").fill("5");
-  await modal.getByRole("button", { name: "Profil speichern" }).click();
+  await modal.getByRole("button", { name: "Profil speichern" }).click();  // Betrag (Sitzung) und Profil (neue Version)
   await expect(page.locator("#profileCard")).toContainText("5 Jahre");
+  await expect(page.locator("#amountValue")).toHaveText("20.000 €");
 
   await page.locator("#chatInput").fill("Prüfe die Geeignetheit von Aktien-ETF.");
   await page.getByRole("button", { name: "Senden" }).click();

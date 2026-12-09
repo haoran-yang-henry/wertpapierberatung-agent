@@ -3,9 +3,8 @@
 Zeigt je Schicht, welche Technik der Prototyp nutzt und ob sie aktiv ist, mit Demo-Daten läuft, vorbereitet oder
 geplant ist. Der Status kommt aus Konfiguration und Core – nichts wird als aktiv gezeigt, was nicht läuft.
 
-Die Tool-Liste hat das Format einer MCP-Antwort auf ``tools/list`` (name, description, inputSchema, annotations).
-Es sind die Lese-Tools, die der Q&A-Agent heute über API Tool Calling nutzt; ein MCP-Server kann sie später
-unverändert anbieten. Entscheidungsdaten kommen weiter nur über die Core-Adapter.
+Die Tool-Liste ist die Live-Antwort des MCP-Servers „advisory-core“ auf ``tools/list``: genau die Lese-Tools, die der
+Q&A-Agent nutzt. Schreibende Schritte laufen deterministisch über die Core-REST-API, nie über ein Modell.
 """
 
 from __future__ import annotations
@@ -15,17 +14,19 @@ import logging
 from typing import Any
 
 from advisory_agent.config import AgentSettings
-from advisory_agent.graph.qa import build_tools
 from advisory_agent.graph.state import AgentContext
+from advisory_agent.extensions import load_registry, skill_folders
 from advisory_agent.llm import TASKS
+from advisory_agent.mcp_tools import root_cause
 
 API_VERSION = 2  # Oberfläche prüft beim Start, ob der laufende Agent-Dienst zu ihren Dateien passt
 log = logging.getLogger(__name__)
 
 TOOL_SOURCES = {
-    "get_assessment": "Core-API · Prüfergebnis dieser Sitzung",
-    "get_recommendation": "Sitzungszustand (Checkpoint)",
-    "get_profile_summary": "Sitzungszustand · pseudonymisiertes Profil",
+    "get_assessment": "Core-API · Prüfergebnis dieser Sitzung zum aktuellen Profil",
+    "get_recommendation": "Core-API · Empfehlung dieser Sitzung zum aktuellen Profil",
+    "get_profile_summary": "Core-API · pseudonymisiertes Profil mit Validierung",
+    "get_rules": "Core-API · gültiges Regelwerk (Regel-IDs, Fundstellen)",
     "search_regulations": "Core-API · Retrieval im Regelwerk",
     "search_products": "Core-API · Retrieval in Produktdokumenten",
 }
@@ -40,7 +41,7 @@ SKILLS = {
                     "Erklärungs-Guard prüft Zahlen und Produkte, 1 Wiederholung, sonst Vorlage"),
     "assessment_explanation": ("Prüfergebnis erläutern (F02)", "Reihenfolge der Regel-IDs (Structured Output)",
                                "Sätze kommen aus den Regelergebnissen, das LLM ordnet nur"),
-    "qa": ("Rückfragen beantworten", "Antwort mit Regel-ID oder Fundstelle (ReAct, nur Lese-Tools)",
+    "qa": ("Rückfragen beantworten", "Antwort mit Regel-ID oder Fundstelle (Tool-Loop über MCP, nur Lese-Tools)",
            "Zitat-Guard gegen die Tool-Ergebnisse, 1 Reparaturversuch mit Feedback, sonst Vorlage"),
 }
 
@@ -50,22 +51,16 @@ TASK_SHORT = {"router": "Routing", "extraction": "Extraktion", "explanation": "B
 DATA_FLOW = [
     "Kunden-, Produkt- und Zielmarktdaten kommen nur über Adapter im Core: validiert, versioniert, mit Quelle.",
     "Die Regeln entscheiden auf diesem Stand. Prüfsumme des Regelwerks und Input-Hash stehen im Audit.",
-    "Die KI liest über Lese-Tools der Core-API. Dieselben Tool-Schemas kann ein MCP-Server anbieten.",
+    "Die KI liest nur über den MCP-Server „advisory-core“: Lese-Tools, an die Sitzung gebunden, ohne Schreibrechte.",
     "Externe MCP-Quellen (etwa Marktdaten) nur für Rückfragen und als extern gekennzeichnet, nie für die Eignung.",
 ]
 
 
-def tool_catalog() -> list[dict[str, Any]]:
-    """Lese-Tools des Q&A-Agenten im MCP-Format; ``source`` zeigt, woher das Tool seine Daten liest."""
-    out = []
-    for t in build_tools({}, None, []):  # Closures greifen erst beim Aufruf auf Sitzung und Core zu
-        schema = t.tool_call_schema.model_json_schema()
-        out.append({"name": t.name, "description": t.description,
-                    "inputSchema": {"type": "object", "properties": schema.get("properties", {}),
-                                    "required": schema.get("required", [])},
-                    "annotations": {"readOnlyHint": True, "openWorldHint": False},
-                    "source": TOOL_SOURCES.get(t.name, "–")})
-    return out
+async def tool_catalog(ctx: AgentContext) -> list[dict[str, Any]]:
+    """``tools/list`` des MCP-Servers; ``source`` zeigt, woher das Tool seine Daten liest."""
+    if ctx.mcp is None:
+        raise RuntimeError("kein MCP-Server konfiguriert")
+    return [{**t, "source": TOOL_SOURCES.get(t["name"], "–")} for t in await ctx.mcp.catalog()]
 
 
 def skill_catalog() -> list[dict[str, Any]]:
@@ -78,7 +73,7 @@ async def _optional(call: Any) -> dict[str, Any] | None:
     try:
         return await call
     except Exception as exc:  # noqa: BLE001 – Ansicht bleibt nutzbar, Status zeigt den Ausfall
-        log.warning("Systemansicht ohne Core-Daten: %s", type(exc).__name__)
+        log.warning("Systemansicht ohne Daten aus Core bzw. MCP-Server: %s", type(root_cause(exc)).__name__)
         return None
 
 
@@ -87,8 +82,10 @@ def _item(name: str, status: str, detail: str) -> dict[str, str]:
 
 
 async def system_view(settings: AgentSettings, ctx: AgentContext, graph: Any) -> dict[str, Any]:
-    info, chain = await asyncio.gather(_optional(ctx.core.system_info()), _optional(ctx.core.audit_verify()))
-    tools = tool_catalog()
+    info, chain, listed = await asyncio.gather(_optional(ctx.core.system_info()), _optional(ctx.core.audit_verify()),
+                                               _optional(tool_catalog(ctx)))
+    tools = listed or []
+    registry = load_registry()
     by_model: dict[str, list[str]] = {}
     for task, spec in TASKS.items():
         by_model.setdefault(spec.model, []).append(TASK_SHORT.get(task, task))
@@ -110,11 +107,14 @@ async def system_view(settings: AgentSettings, ctx: AgentContext, graph: Any) ->
             _item("Kundenkanal", "planned", "perspektivisch"),
         ]},
         {"id": "ai", "title": "AI Layer", "subtitle": "orchestriert und formuliert, entscheidet nicht", "items": [
-            _item("Agent Orchestrator", "active", f"LangGraph · {nodes} Knoten · {checkpointer}"),
+            _item("Agent Orchestrator", "active",
+                  f"LangGraph · {nodes} Knoten · {checkpointer} · Fachschritte über die Core-API, nach Freigabe"),
             _item("LLM Service", "active" if ctx.llm.online else "off",
                   llm_detail if ctx.llm.online else "offline: Vorlagen und Schlüsselwort-Routing"),
-            _item("API Tool Calling", "active", f"Graph-Knoten rufen die Core-API, der Q&A-Agent {len(tools)} Lese-Tools"),
-            _item("MCP", "prepared", "optional: Tool-Schemas liegen im MCP-Format vor, kein Server gestartet"),
+            _item("Capability Interface", "off" if listed is None else "active",
+                  (f"MCP advisory-core nicht erreichbar ({ctx.mcp.target if ctx.mcp else '–'})" if listed is None else
+                   f"MCP advisory-core · {len(tools)} Lese-Tools") +
+                  f" · Skills: {len(TASKS)} eingebaut, {len(skill_folders())} vorbereitet · Plugins: {len(registry.plugins)} geplant"),
         ]},
         {"id": "backend", "title": "Backend Layer", "subtitle": "deterministische Fachlogik", "items": [
             _item("Client Profile Service", "off" if core_down else "active", "Profilversionen, Validierung V-01 bis V-04"),

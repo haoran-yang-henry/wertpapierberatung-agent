@@ -66,7 +66,20 @@ test("session list switches between sessions; F01 note runs through the profile 
   await expect(sessions.first()).toHaveClass(/current/);
   await expect(sessions.first()).toContainText("Noch keine Anfrage");
 
-  await page.getByRole("button", { name: "Gesprächsnotiz anhängen" }).click();
+  await page.getByRole("button", { name: "Hinzufügen" }).click();
+  const menu = page.getByRole("menu", { name: "Hinzufügen" });
+  await menu.getByText("MCP-Server", { exact: true }).click();
+  await expect(menu.locator(".plus-entry", { hasText: "Advisory Core" })).toContainText("aktiv");  // live über tools/list
+  await expect(menu.locator(".plus-entry", { hasText: "Advisory Core" })).toContainText("6 Lese-Tools");
+  await expect(menu.locator(".plus-entry", { hasText: "Marktdaten" })).toContainText("geplant");
+  await menu.getByText("Plugins", { exact: true }).click();
+  await expect(menu).toContainText("Beratungsdokumentation 0.1.0");
+  await expect(menu).toContainText("nach Freigabe");
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await page.getByRole("button", { name: "Hinzufügen" }).click();
+  await page.getByRole("menuitem", { name: /Gesprächsnotiz anhängen/ }).click();
+  await expect(menu).toBeHidden();
   const modal = page.locator("#modal");
   await modal.getByRole("button", { name: "Beispielnotiz laden" }).click();
   await expect(modal.locator("textarea")).toHaveValue(/Festgeld/);

@@ -1,0 +1,18 @@
+[project]
+name = "advisory-mcp"
+version = "0.1.0"
+description = "MCP-Server – stellt lesende Funktionen der Advisory-Core-API als MCP-Tools bereit"
+requires-python = ">=3.12"
+dependencies = [
+  "mcp>=1.20",
+  "httpx>=0.28",
+  "uvicorn[standard]>=0.56",
+  "pydantic-settings>=2.16",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/advisory_mcp"]

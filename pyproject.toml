@@ -3,7 +3,7 @@ name = "investment-advisory-agent"
 version = "0.1.0"
 description = "KI-Wertpapierberatungs-Agent – Prototyp: Advisory Core (DDD) + Agent Service (LangGraph)"
 requires-python = ">=3.12"
-dependencies = ["advisory", "advisory-agent"]
+dependencies = ["advisory", "advisory-agent", "advisory-mcp"]
 
 [tool.uv]
 package = false
@@ -11,9 +11,10 @@ package = false
 [tool.uv.sources]
 advisory = { workspace = true }
 advisory-agent = { workspace = true }
+advisory-mcp = { workspace = true }
 
 [tool.uv.workspace]
-members = ["backend", "agent"]
+members = ["backend", "agent", "mcp-server"]
 
 [dependency-groups]
 dev = ["pytest>=9", "pytest-asyncio>=1.0", "httpx>=0.28", "import-linter>=2.17"]
@@ -21,10 +22,10 @@ dev = ["pytest>=9", "pytest-asyncio>=1.0", "httpx>=0.28", "import-linter>=2.17"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-testpaths = ["backend/tests", "agent/tests"]
+testpaths = ["backend/tests", "agent/tests", "mcp-server/tests"]
 
 [tool.importlinter]
-root_packages = ["advisory", "advisory_agent"]
+root_packages = ["advisory", "advisory_agent", "advisory_mcp"]
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
@@ -34,10 +35,16 @@ source_modules = ["advisory"]
 forbidden_modules = ["advisory_agent", "langgraph", "langchain", "langchain_core", "langchain_anthropic", "langfuse", "anthropic"]
 
 [[tool.importlinter.contracts]]
-name = "Agent spricht mit dem Core nur über die REST-API"
+name = "Agent spricht mit dem Core nur über die REST-API und mit dem MCP-Server nur über das Protokoll"
 type = "forbidden"
 source_modules = ["advisory_agent"]
-forbidden_modules = ["advisory"]
+forbidden_modules = ["advisory", "advisory_mcp"]
+
+[[tool.importlinter.contracts]]
+name = "MCP-Server kapselt die REST-API des Core und kennt weder Core-Code noch Agent noch KI-Frameworks"
+type = "forbidden"
+source_modules = ["advisory_mcp"]
+forbidden_modules = ["advisory", "advisory_agent", "langgraph", "langchain", "langchain_core", "langchain_anthropic", "anthropic"]
 
 [[tool.importlinter.contracts]]
 name = "Domänenschicht ist framework- und infrastrukturfrei"

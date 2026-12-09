@@ -71,3 +71,29 @@ async def test_http_session_message_and_resume(core_client):
         assert any(e["body"]["payload"].get("steps") for e in timeline)
         restored = (await http.get(f"/agent/sessions/{sid}?include_results=true")).json()
         assert restored["results"]["extraction"]["id"] == restored["values"]["extraction"]["id"]
+
+
+async def test_amount_changes_in_profile_area_and_invalidates_results(core_client):
+    """Anlagebetrag im Profilbereich ändern: keine neue Profilversion, aber keine Empfehlung zum alten Betrag mehr."""
+    app = create_app(offline_settings(), core=core_client, checkpointer=InMemorySaver())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent", timeout=30) as http:
+        started = await http.post("/agent/sessions", json={"client_id": "1024", "planned_amount_eur": 50000})
+        sid = started.json()["session"]["id"]
+        first = parse_sse((await http.post(f"/agent/sessions/{sid}/messages", json={"text": "Welche Produkte passen?"})).text)
+        rec = next(d["payload"] for e, d in first if e == "result" and d["type"] == "recommendation")
+        assert float(rec["planned_amount_eur"]) == 50000
+
+        for bad in ({"planned_amount_eur": 0}, {}):
+            assert (await http.patch(f"/agent/sessions/{sid}", json=bad)).status_code == 422
+        changed = await http.patch(f"/agent/sessions/{sid}", json={"planned_amount_eur": 20000})
+        assert changed.status_code == 200 and float(changed.json()["session"]["planned_amount_eur"]) == 20000
+        assert (await http.get(f"/agent/sessions/{sid}")).json()["profile"]["version"] == 3  # Profil unverändert
+
+        again = parse_sse((await http.post(f"/agent/sessions/{sid}/messages", json={"text": "Welche Produkte passen?"})).text)
+        steps = {s["id"]: s for s in next(d for e, d in again if e == "plan")["steps"]}
+        assert "assess_product" in steps and "explain" in steps  # Prüfung und Begründung zum neuen Betrag
+        assert "note" not in steps["recommend"]  # Plan = Ablauf: nicht „wiederverwendet“
+        new_rec = next(d["payload"] for e, d in again if e == "result" and d["type"] == "recommendation")
+        assert new_rec["id"] != rec["id"] and float(new_rec["planned_amount_eur"]) == 20000
+        done = [d for e, d in again if e == "step_completed" and d["node"] == "recommend"]
+        assert done and "wiederverwendet" not in done[0].get("summary", "")

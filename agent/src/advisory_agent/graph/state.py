@@ -10,6 +10,7 @@ from langgraph.graph.message import add_messages
 
 from advisory_agent.core_client import CoreClient
 from advisory_agent.llm import LLMGateway
+from advisory_agent.mcp_tools import McpToolbox
 
 
 def merge_assessments(left: dict[str, Any] | None, right: dict[str, Any] | None) -> dict[str, Any]:
@@ -69,3 +70,4 @@ class AgentContext:
     llm: LLMGateway
     advisor_id: str = "B-001"
     product_ids: list[str] | None = None  # Cache der Katalog-IDs
+    mcp: McpToolbox | None = None  # lesende Tools für den Q&A-Agenten (MCP-Server „advisory-core“)

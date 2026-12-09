@@ -16,8 +16,6 @@
   </div>
   <div class="actions">
     <select id="clientSelect" aria-label="Kunde" disabled></select>
-    <label for="amountInput" class="amount-label">Anlagebetrag (€)</label>
-    <input id="amountInput" type="number" min="0" step="0.01" title="Anlagebetrag für neue Sitzung (€)">
   </div>
 </header>
 <div id="appBanner" class="app-banner" role="alert" hidden></div>
@@ -48,9 +46,13 @@
     <div class="composer">
       <div class="quick" id="quick"></div>
       <form id="chatForm">
-        <button type="button" class="btn icon" id="attachBtn" disabled title="Gesprächsnotiz anhängen (F01)" aria-label="Gesprächsnotiz anhängen">
-          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
+        <div class="plus">
+          <button type="button" class="btn icon" id="plusBtn" disabled aria-haspopup="menu" aria-expanded="false" aria-controls="plusMenu"
+                  title="Notiz anhängen · MCP-Server · Skills · Plugins" aria-label="Hinzufügen">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          </button>
+          <div id="plusMenu" class="plus-menu hidden" role="menu" aria-label="Hinzufügen"></div>
+        </div>
         <input id="chatInput" autocomplete="off" disabled placeholder="Frage oder Auftrag an den Assistenten …">
         <button class="btn primary" id="sendBtn" disabled>Senden</button>
       </form>

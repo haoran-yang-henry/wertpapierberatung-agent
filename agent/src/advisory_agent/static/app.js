@@ -549,7 +549,11 @@ function renderProfile(client, p, v, flash) {
       el("dt", {}, "Risikoklasse"), el("dd", {}, p.risk_class ?? "–"),
       el("dt", {}, "Anlagehorizont"), el("dd", {}, p.horizon_years != null ? `${p.horizon_years} Jahre` : "–"),
       el("dt", {}, "Verlusttragfähigkeit"), el("dd", {}, fmtEur(p.loss_capacity_eur)),
-      el("dt", {}, "Nachhaltigkeit"), el("dd", {}, pref?.has_preference ? `mind. ${pref.min_share_pct} % nachhaltig` : "keine Präferenz")),
+      el("dt", {}, "Nachhaltigkeit"), el("dd", {}, pref?.has_preference ? `mind. ${pref.min_share_pct} % nachhaltig` : "keine Präferenz"),
+      el("dt", { title: "Gilt für diese Beratung (R-03), ändern unter „Bearbeiten“" }, "Anlagebetrag"),
+      S.session?.planned_amount_eur == null
+        ? el("dd", { id: "amountValue", class: "missing", title: "R-03 braucht den Betrag: unter „Bearbeiten“ erfassen" }, "offen")
+        : el("dd", { id: "amountValue" }, fmtEur(S.session.planned_amount_eur))),
     el("div", { class: "facts-group", title: RULE_HINT["R-05"] }, "Abgleich mit dem Zielmarkt (R-04, R-05)"),
     el("dl", { class: "facts" },
       el("dt", {}, "Kundengattung"), el("dd", {}, p.client_category ?? "–"),
@@ -718,11 +722,19 @@ async function openProfileEditor() {
   // Nicht erfasste Kategorien bleiben offen (R-04 → Prüfung erforderlich), solange der Berater sie nicht ankreuzt.
   const knowledge = options.knowledge_categories.map((key) => [key, el("input", { type: "checkbox", checked: recorded[key] === true }), key in recorded]);
   const reviews = conflicts.map((item) => [item, el("input", { type: "checkbox" })]);
+  // Der Anlagebetrag gehört zur Beratung, nicht zum Profil: Ändert sich nur er, entsteht keine neue Profilversion.
+  let amountBefore = S.session?.planned_amount_eur ?? null;
+  const amount = el("input", { type: "number", min: "0.01", step: "0.01", placeholder: "offen", value: amountBefore ?? "" });
+  const amountValue = () => amount.value === "" ? null : Number(amount.value);
+  const amountChanged = () => amountValue() !== (amountBefore == null ? null : Number(amountBefore));
+  let profileTouched = false;
   const save = el("button", { type: "submit", class: "btn primary" }, "Profil speichern");
+  const label = () => { save.textContent = amountChanged() && !profileTouched ? "Anlagebetrag übernehmen" : "Profil speichern"; };
+  amount.addEventListener("input", label);
   const checks = (label, items) => el("div", { class: "edit-group", role: "group", "aria-label": label },
     el("span", { class: "edit-label" }, label),
     items.map(([key, control, known = true]) => el("label", { class: known ? "check" : "check unknown", title: known ? null : "bisher nicht erfasst" }, control, key)));
-  const form = el("form", {},
+  const profilePart = el("div", {},
     el("p", { class: "why" }, "Speichern legt eine neue Profilversion an und bestätigt die Angaben mit heutigem Datum (V-02). "
       + "Die Angaben geben die Situation des Kunden wieder. Sie werden nicht an ein Produkt angepasst."),
     el("div", { class: "edit-fields" },
@@ -737,12 +749,41 @@ async function openProfileEditor() {
     reviews.length ? el("fieldset", { class: "edit-conflicts" }, el("legend", {}, "Offene Angaben klären"),
       reviews.map(([item, control]) => el("div", {},
         item.changes.map((ch) => el("div", {}, el("strong", {}, ch.label), `: ${ch.proposed_value} · „${ch.evidence}“`)),
-        el("label", {}, control, "Mit dem Kunden geklärt. Die gespeicherten Angaben gelten für diese Notiz.")))) : null,
-    error, el("div", { class: "foot" }, cancel, save));
+        el("label", {}, control, "Mit dem Kunden geklärt. Die gespeicherten Angaben gelten für diese Notiz.")))) : null);
+  for (const type of ["input", "change"]) profilePart.addEventListener(type, () => { profileTouched = true; label(); });
+  const form = el("form", {},
+    el("fieldset", { class: "edit-amount" }, el("legend", {}, "Diese Beratung"),
+      el("label", {}, "Anlagebetrag (€)", amount),
+      el("p", { class: "hint" }, "Grundlage für R-03 (Verlusttragfähigkeit). Gilt nur für diese Sitzung und legt keine neue Profilversion an.")),
+    profilePart, error, el("div", { class: "foot" }, cancel, save));
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (!amount.reportValidity()) return;
     error.textContent = "";
     save.disabled = true;
+    const onlyAmount = amountChanged() && !profileTouched;
+    try {
+      if (amountChanged()) {
+        const res = await api(`/agent/sessions/${sessionId}`, { method: "PATCH", body: JSON.stringify({ planned_amount_eur: amountValue() }) });
+        if (S.session?.id !== sessionId) return;
+        announceAmount(amountBefore, res.session.planned_amount_eur);
+        S.session = res.session;
+        amountBefore = res.session.planned_amount_eur ?? null;  // ein zweiter Klick nach einem Profilfehler ändert ihn nicht erneut
+        label();
+        refreshSessions().catch(console.warn);
+      }
+      if (onlyAmount) {
+        stateRequest++;
+        closeModal();
+        renderProfile(S.client, S.profile, S.validation, true);
+        refreshAudit().catch(console.warn);
+        return;
+      }
+    } catch (e) {
+      error.textContent = e.message;
+      save.disabled = false;
+      return;
+    }
     const body = { base_version: p.version, client_category: category.value || null, risk_class: risk.value || null,
       horizon_years: horizon.value || null, loss_capacity_eur: loss.value || null, sustainability_min_pct: minimum.value || null,
       objectives: objectives.filter(([, control]) => control.checked).map(([key]) => key),
@@ -767,6 +808,15 @@ async function openProfileEditor() {
       error.textContent = e.message;
     } finally { save.disabled = false; }
   });
+
+  // Ergebnisse zum alten Betrag zurückziehen – wie nach einer Profiländerung; der Verlauf bleibt sichtbar.
+  function announceAmount(before, after) {
+    $("#feed").querySelectorAll(".result").forEach((card) => card.remove());
+    S.values = {};
+    const text = (v) => v == null ? "offen" : fmtEur(v);
+    addBubble("agent", `Der Anlagebetrag dieser Beratung ist jetzt ${text(after)} (vorher ${text(before)}). `
+      + "Prüfungen und Empfehlungen zum alten Betrag gelten nicht mehr; sie werden mit der nächsten Anfrage neu erstellt.");
+  }
   $("#modalCard").replaceChildren(el("h3", {}, "Kundenprofil bearbeiten"), form);
   risk.focus();
 }
@@ -954,8 +1004,10 @@ async function renderSystem() {
         pill(item.status), el("div", {}, el("b", {}, item.name), el("span", { class: "sys-detail" }, item.detail))))))),
     el("section", { class: "sys-block" }, el("h4", {}, "Externe Daten: so laufen sie ein"),
       el("ol", {}, sys.data_flow.map((line) => el("li", {}, line)))),
-    el("section", { class: "sys-block" }, el("h4", {}, "Lese-Tools im MCP-Format (tools/list)"),
-      el("p", { class: "hint" }, "Heute nutzt sie der Q&A-Agent per API Tool Calling. Ein MCP-Server könnte dieselben Schemas anbieten."),
+    el("section", { class: "sys-block" }, el("h4", {}, "MCP-Server advisory-core: Lese-Tools (tools/list)"),
+      el("p", { class: "hint" }, sys.tools.length
+        ? "Der Q&A-Agent lädt sie live vom Server. Die Sitzung setzt der Agent bei jedem Aufruf, nicht das Modell; schreibende Schritte laufen über die Core-API."
+        : "MCP-Server nicht erreichbar: Der Q&A-Agent antwortet mit Fundstellen aus der Vorlage."),
       el("ul", { class: "sys-tools" }, sys.tools.map((tool) => el("li", {}, el("details", {},
         el("summary", {}, el("code", {}, tool.name), ` · ${tool.source}`),
         el("p", {}, tool.description),
@@ -1011,11 +1063,13 @@ function setRunning(on) {
 
 function updateControls() {
   const blocked = !canSend();
-  document.querySelectorAll("#sendBtn, #attachBtn, #quick button, .clarify button, .profile-action").forEach((b) => { b.disabled = blocked; });
+  document.querySelectorAll("#sendBtn, #quick button, .clarify button, .profile-action").forEach((b) => { b.disabled = blocked; });
+  $("#plusBtn").disabled = S.creating || !S.session;  // Erweiterungen sind auch während eines Laufs einsehbar
+  const noteItem = $("#plusNote");
+  if (noteItem) noteItem.disabled = blocked;
   // Tippen bleibt während eines Laufs möglich; ohne Sitzung nicht – ein Entwurf ginge beim Laden verloren.
   $("#chatInput").disabled = S.creating || !S.session;
   $("#clientSelect").disabled = S.creating;
-  $("#amountInput").disabled = S.creating;
   $("#newSessionBtn").disabled = S.creating;
   if ($(".assessment-review-button")) $(".assessment-review-button").disabled = S.running || S.pending?.kind !== "confirm_assessment";
   if ($("#editProfileBtn")) $("#editProfileBtn").disabled = blocked;
@@ -1060,9 +1114,8 @@ function clearSession() {
 
 function showSession(res) {
   clearSession();
-  const { id, client_id, planned_amount_eur } = res.session;
+  const { id, client_id } = res.session;
   S.session = res.session;
-  $("#amountInput").value = planned_amount_eur ?? "";
   $("#sessionId").textContent = id;
   renderProfile(res.client, res.profile, res.validation, true);
   localStorage.setItem(sessionKey(client_id), id);
@@ -1142,11 +1195,14 @@ async function createSession(clientId, amount) {
   refreshAudit().catch(console.warn);
 }
 
+// Das Erstgespräch aus dem Seed für 1024 hat einen eigenen Startbetrag; sonst ist der Betrag zunächst offen.
+const startAmount = (clientId) => clientId === "1024" ? 50000 : null;
+
 async function newSession() {
   const clientId = $("#clientSelect").value;
-  const amountInput = $("#amountInput");
-  if (!clientId || !amountInput.reportValidity()) return;
-  const amount = amountInput.value === "" ? null : amountInput.valueAsNumber;
+  if (!clientId) return;
+  // Eine neue Sitzung desselben Kunden übernimmt den Anlagebetrag; ändern lässt er sich im Profilbereich.
+  const amount = S.session?.client_id === clientId ? S.session.planned_amount_eur ?? null : startAmount(clientId);
   await openSession(() => createSession(clientId, amount));
   if (S.session) $("#chatInput").focus();
 }
@@ -1158,14 +1214,11 @@ async function openCustomer() {
   $("#chatInput").value = "";  // kein Entwurf zum nächsten Kunden mitnehmen
   $("#sessionList").replaceChildren();
   $("#sessionCount").textContent = "";
-  // Das Erstgespräch aus dem Seed für 1024 hat einen eigenen Startbetrag.
-  const initialAmount = clientId === "1024" ? 50000 : null;
-  $("#amountInput").value = initialAmount ?? "";
   await openSession(async () => {
     const id = localStorage.getItem(sessionKey(clientId));
     if (id && await restoreSession(id, clientId)) return;
     localStorage.removeItem(sessionKey(clientId));
-    await createSession(clientId, initialAmount);
+    await createSession(clientId, startAmount(clientId));
   });
 }
 
@@ -1270,6 +1323,61 @@ function sendNote(text) {
   return true;
 }
 
+// ------------------------------------------------------------------ „+“-Menü: Notiz und Capability Interface
+
+const CLIP_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+let plusRequest = 0;
+
+function closePlusMenu() {
+  plusRequest++;
+  $("#plusMenu").classList.add("hidden");
+  $("#plusBtn").setAttribute("aria-expanded", "false");
+}
+
+async function togglePlusMenu() {
+  const menu = $("#plusMenu");
+  if (!menu.classList.contains("hidden")) return closePlusMenu();
+  const request = ++plusRequest;
+  $("#plusBtn").setAttribute("aria-expanded", "true");
+  menu.classList.remove("hidden");
+  const note = el("button", { type: "button", role: "menuitem", class: "plus-item", id: "plusNote", disabled: !canSend(),
+    onclick: () => { closePlusMenu(); openNoteModal(); } },
+    el("span", { class: "plus-ico", html: CLIP_ICON }),
+    el("span", {}, el("b", {}, "Gesprächsnotiz anhängen"), el("span", { class: "sub" }, "F01 · Profilfelder mit wörtlichem Beleg")));
+  menu.replaceChildren(note, el("p", { class: "muted plus-wait" }, "Capability Interface wird geladen …"));
+  let ext;
+  try {
+    ext = await api("/agent/extensions");
+  } catch (e) {
+    if (request === plusRequest) menu.replaceChildren(note, el("p", { class: "warnbox" }, `Erweiterungen nicht verfügbar: ${e.message}`));
+    return;
+  }
+  if (request !== plusRequest) return;
+  const pill = (status) => el("span", { class: `sys-pill s-${status}` }, SYSTEM_STATUS[status] || status);
+  const entry = (name, sub, status, title) => el("li", { class: "plus-entry", title: title || "" },
+    el("div", {}, el("b", {}, name), el("span", { class: "sub" }, sub)), pill(status));
+  const reserved = (label) => el("li", { class: "plus-entry reserved" }, el("span", {}, `+ ${label}`), el("span", { class: "sub" }, "nach Freigabe"));
+  const count = (list) => Object.entries(list.reduce((acc, x) => ({ ...acc, [x.status]: (acc[x.status] || 0) + 1 }), {}))
+    .map(([status, n]) => `${n} ${SYSTEM_STATUS[status] || status}`).join(" · ");
+  const accordion = (ev) => {  // immer nur eine Gruppe offen: das Menü bleibt über dem Eingabefeld überschaubar
+    if (ev.target.open) menu.querySelectorAll(".plus-group[open]").forEach((d) => { if (d !== ev.target) d.open = false; });
+  };
+  const group = (title, list, items, addLabel) => el("details", { class: "plus-group", ontoggle: accordion },
+    el("summary", { role: "menuitem" }, el("b", {}, title), el("span", { class: "sub" }, count(list))),
+    el("ul", {}, items, reserved(addLabel)));
+  menu.replaceChildren(note,
+    el("div", { class: "plus-head" }, "Capability Interface"),
+    group("MCP-Server", ext.mcp_servers, ext.mcp_servers.map((s) =>
+      entry(s.name, s.tools?.length ? `${s.tools.length} Lese-Tools · nur lesend` : s.description, s.status,
+        s.tools?.length ? `${s.description}\n${s.tools.join(", ")}` : "")), "Server anbinden"),
+    group("Skills", ext.skills, ext.skills.map((s) =>
+      entry(s.name, s.model ? `${s.id} · ${s.model}` : `Agent Skill · ${s.source}${s.id}`, s.status, s.description)), "Skill hinzufügen"),
+    group("Plugins", ext.plugins, ext.plugins.map((pl) =>
+      entry(`${pl.name} ${pl.version}`, `MCP: ${pl.mcp_servers.join(", ")} · Skills: ${pl.skills.join(", ")}`, pl.status, pl.description)),
+      "Plugin installieren"),
+    el("p", { class: "plus-foot" }, ext.governance));
+}
+
 function openNoteModal() {
   if (!canSend()) return;
   const area = el("textarea", { rows: 12, maxlength: MAX_NOTE, "aria-label": "Text der Notiz", placeholder: "Notiz aus dem Kundengespräch einfügen …" });
@@ -1356,13 +1464,15 @@ async function init() {
     `LangGraph-Ansicht nicht verfügbar: ${e.message}. Bitte den Agent-Dienst neu starten (make dev) und die Seite neu laden.`)));
   $("#flowZoom").addEventListener("click", () => Flow.toggleBig());
   $("#flowFollow").addEventListener("click", () => Flow.follow());
-  $("#attachBtn").addEventListener("click", openNoteModal);
+  $("#plusBtn").addEventListener("click", togglePlusMenu);
+  document.addEventListener("click", (e) => { if (!e.target.closest(".plus")) closePlusMenu(); });
   $("#chatForm").addEventListener("submit", (e) => { e.preventDefault(); const t = $("#chatInput").value.trim(); if (t && send(t)) $("#chatInput").value = ""; });
   $("#pendingBtn").addEventListener("click", () => { if (S.pending) showInterrupt(S.pending); });
   $("#newSessionBtn").addEventListener("click", newSession);
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (!$("#modal").classList.contains("hidden")) closeModal();
+    if (!$("#plusMenu").classList.contains("hidden")) { closePlusMenu(); $("#plusBtn").focus(); }
+    else if (!$("#modal").classList.contains("hidden")) closeModal();
     else Flow.toggleBig(false);
   });
   $("#auditRefresh").addEventListener("click", () => refreshAudit().catch(console.warn));

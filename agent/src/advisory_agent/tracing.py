@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -40,8 +39,6 @@ LANGFUSE_SCOPE = "langfuse-sdk"
 # Das Anthropic-SDK erzeugt eigene OTel-Spans je Request – ohne Ein-/Ausgabe und als zusätzliche Wurzel. Dieselben
 # Aufrufe erfasst der LangChain-Handler vollständig (Prompt, Antwort, Thinking, Tokens, Kosten) → nicht exportieren.
 ANTHROPIC_SDK_SCOPE = "com.anthropic.sdk.python"
-# Hooks der create_agent-Middleware, z. B. "PIIMiddleware[iban].before_model": Framework-Interna ohne Aussage.
-_MIDDLEWARE_HOOK = re.compile(r"^\w+(?:\[[^\]]*\])?\.(?:before|after)_(?:model|agent)$")
 
 
 class InlineCallbackHandler(CallbackHandler):
@@ -74,14 +71,14 @@ def _release() -> str:
 def export_span(span: ReadableSpan) -> bool:
     """Exportfilter: Langfuse-Standardfilter ohne Dubletten und ohne Framework-Interna.
 
-    Ausgeblendet werden nur Blatt-Spans (Verzweigungsfunktionen der bedingten Kanten, Middleware-Hooks), damit kein
-    Kind seinen Elternknoten verliert."""
+    Ausgeblendet werden nur Blatt-Spans (Verzweigungsfunktionen der bedingten Kanten), damit kein Kind seinen
+    Elternknoten verliert."""
     if not is_default_export_span(span):
         return False
     scope = span.instrumentation_scope.name if span.instrumentation_scope else ""
     if scope == ANTHROPIC_SDK_SCOPE:
         return False
-    if scope == LANGFUSE_SCOPE and (span.name in _state.hidden or _MIDDLEWARE_HOOK.match(span.name)):
+    if scope == LANGFUSE_SCOPE and span.name in _state.hidden:
         return False
     return True
 
@@ -192,22 +189,32 @@ def turn(*, session_id: str, user_id: str, run_id: str, kind: str, input: Any) -
 
 
 @contextmanager
-def guardrail(name: str, *, input: Any) -> Iterator[Any]:
-    """Guardrail-Observation unter dem aktuellen Knoten (``update(output=…, level=…)`` im Block). Ohne Tracing No-op."""
+def observation(as_type: str, name: str, *, input: Any) -> Iterator[Any]:
+    """Observation unter dem aktuellen Span (``update(output=…, level=…)`` im Block). Ohne Tracing No-op."""
     client = _state.client
     if client is None:
         yield _NoObservation()
         return
     stack = ExitStack()
     try:
-        obs = stack.enter_context(client.start_as_current_observation(as_type="guardrail", name=name, input=input))
+        obs = stack.enter_context(client.start_as_current_observation(as_type=as_type, name=name, input=input))
     except Exception as e:  # noqa: BLE001
-        log.warning("Guardrail-Observation nicht gestartet: %s", e)
+        log.warning("Observation %s (%s) nicht gestartet: %s", name, as_type, e)
         stack.close()
         yield _NoObservation()
         return
     with stack:
         yield obs
+
+
+def guardrail(name: str, *, input: Any) -> Any:
+    """Guardrail-Observation unter dem aktuellen Knoten."""
+    return observation("guardrail", name, input=input)
+
+
+def tool(name: str, *, input: Any) -> Any:
+    """Tool-Aufruf (hier: MCP ``tools/call``) als Observation."""
+    return observation("tool", name, input=input)
 
 
 def flagged(message: str) -> dict[str, str]:

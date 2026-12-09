@@ -90,6 +90,9 @@ class RecommendationService:
             "fit_weights_version": rec.fit_weights_version}, session_id=session_id, actor=actor))
         return rec
 
+    async def for_session(self, session_id: str) -> list[Recommendation]:
+        return [Recommendation.model_validate(d) for d in await self._store.find(RECOMMENDATION, session_id=session_id)]
+
     async def get(self, recommendation_id: str) -> Recommendation:
         doc = await self._store.get(RECOMMENDATION, recommendation_id)
         if doc is None:

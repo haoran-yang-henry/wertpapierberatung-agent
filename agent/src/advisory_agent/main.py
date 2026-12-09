@@ -19,7 +19,7 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from advisory_agent import tracing
 from advisory_agent.config import AgentSettings, load_settings
@@ -29,9 +29,11 @@ from advisory_agent.graph.state import AgentContext
 from advisory_agent.graph.topology import graph_view
 from advisory_agent.guards import MAX_CHAT, MAX_NOTE, mask_trace
 from advisory_agent.llm import TASKS, LLMGateway
+from advisory_agent.mcp_tools import McpToolbox
 from advisory_agent.runner import AgentRunner
 from advisory_agent.runs import MemorySessionLock, PgSessionLock, Run, RunManager, SessionBusy
-from advisory_agent.system import API_VERSION, system_view
+from advisory_agent.extensions import extensions_view
+from advisory_agent.system import API_VERSION, skill_catalog, system_view
 from advisory_agent.transcript import MemoryTranscript, PgTranscript
 
 STATIC = Path(__file__).parent / "static"
@@ -55,6 +57,10 @@ Runs = Annotated[RunManager, Depends(get_runs)]
 class SessionIn(BaseModel):
     client_id: str = "1024"
     planned_amount_eur: float | None = 50000
+
+
+class AmountIn(BaseModel):
+    planned_amount_eur: float | None = Field(gt=0)  # null = Betrag noch offen (R-03 → Prüfung erforderlich)
 
 
 class MessageIn(BaseModel):
@@ -153,7 +159,7 @@ async def _postgres_checkpointer(settings: AgentSettings) -> tuple[Any, Any]:
 
 
 def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None = None,
-               checkpointer: Any = None) -> FastAPI:
+               checkpointer: Any = None, mcp: McpToolbox | None = None) -> FastAPI:
     settings = settings or load_settings()
 
     @asynccontextmanager
@@ -164,7 +170,7 @@ def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None
             if saver is None:
                 saver, pool = (await _postgres_checkpointer(settings) if settings.agent_checkpointer == "postgres"
                                else (InMemorySaver(), None))
-            app.state.runner = make_runner(settings, core or CoreClient(settings.core_url), saver)
+            app.state.runner = make_runner(settings, core or CoreClient(settings.core_url), saver, mcp)
             lock = PgSessionLock(settings.database_url) if pool is not None else MemorySessionLock()
             transcript = PgTranscript(pool) if pool is not None else MemoryTranscript()
             await transcript.setup()
@@ -180,7 +186,7 @@ def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None
 
     app = FastAPI(title="Advisory Agent", version="0.1.0", lifespan=lifespan,
                   description="LangGraph-Orchestrierung, SSE und Berater-UI. Fachlogik liegt im Advisory Core.")
-    app.state.runner = make_runner(settings, core, checkpointer) if (core and checkpointer) else None
+    app.state.runner = make_runner(settings, core, checkpointer, mcp) if (core and checkpointer) else None
     app.state.runs = RunManager(app.state.runner.run, MemorySessionLock()) if app.state.runner else None
 
     @app.exception_handler(CoreError)
@@ -205,6 +211,11 @@ def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None
     async def system(r: Runner) -> dict[str, Any]:
         """Architekturansicht (Folie 7) mit Live-Status, Lese-Tools im MCP-Format und LLM-Aufgaben."""
         return await system_view(settings, r.ctx, r.graph)
+
+    @app.get("/agent/extensions")
+    async def extensions(r: Runner) -> dict[str, Any]:
+        """Capability Interface für das „+“-Menü: MCP-Server (live), Skills, Plugins – mit Freigabestatus."""
+        return await extensions_view(r.ctx, skill_catalog())
 
     @app.get("/agent/profile/options")
     async def profile_options(r: Runner) -> dict[str, list[str]]:
@@ -288,8 +299,9 @@ def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None
         session = await r.ctx.core.session(session_id)
         return await r.ctx.core.profile_conflicts(session["client_id"])
 
-    @app.patch("/agent/sessions/{session_id}/profile")
-    async def edit_profile(session_id: str, body: dict[str, Any], r: Runner, runs: Runs) -> dict[str, Any]:
+    @asynccontextmanager
+    async def idle_session(session_id: str, r: AgentRunner, runs: RunManager) -> AsyncIterator[dict[str, Any]]:
+        """Profil und Anlagebetrag nur ändern, wenn kein Lauf aktiv oder offen ist: Der Graph liest beides je Turn neu."""
         try:
             lease = await runs.lock.acquire(session_id)
         except SessionBusy:
@@ -298,9 +310,21 @@ def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None
             session = await r.ctx.core.session(session_id)
             if (await r.snapshot(session_id))["next"]:
                 raise HTTPException(409, "Bitte zuerst den offenen Lauf abschließen oder eine neue Sitzung öffnen")
-            return await r.ctx.core.edit_profile(session["client_id"], session_id, mask_trace(data=body))
+            yield session
         finally:
             await lease.release()
+
+    @app.patch("/agent/sessions/{session_id}/profile")
+    async def edit_profile(session_id: str, body: dict[str, Any], r: Runner, runs: Runs) -> dict[str, Any]:
+        async with idle_session(session_id, r, runs) as session:
+            return await r.ctx.core.edit_profile(session["client_id"], session_id, mask_trace(data=body))
+
+    @app.patch("/agent/sessions/{session_id}")
+    async def set_planned_amount(session_id: str, body: AmountIn, r: Runner, runs: Runs) -> dict[str, Any]:
+        """Anlagebetrag dieser Beratung (im Cockpit im Profilbereich). Keine neue Profilversion; Prüfungen und
+        Empfehlungen zum alten Betrag werden beim nächsten Auftrag neu erstellt."""
+        async with idle_session(session_id, r, runs):
+            return {"session": await r.ctx.core.set_planned_amount(session_id, body.planned_amount_eur)}
 
     @app.get("/agent/sessions/{session_id}/records/{kind}/{record_id}")
     async def session_record(session_id: str, kind: str, record_id: str, r: Runner) -> dict[str, Any]:
@@ -341,8 +365,11 @@ def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None
     return app
 
 
-def make_runner(settings: AgentSettings, core: CoreClient | None, checkpointer: Any) -> AgentRunner:
-    ctx = AgentContext(core=core or CoreClient(settings.core_url), llm=LLMGateway(settings), advisor_id=settings.advisor_id)
+def make_runner(settings: AgentSettings, core: CoreClient | None, checkpointer: Any,
+                mcp: McpToolbox | None = None) -> AgentRunner:
+    """``mcp``: Tool-Server des Q&A-Agenten; Standard ist ``settings.mcp_url`` (Streamable HTTP)."""
+    ctx = AgentContext(core=core or CoreClient(settings.core_url), llm=LLMGateway(settings), advisor_id=settings.advisor_id,
+                       mcp=mcp or McpToolbox(settings.mcp_url))
     return AgentRunner(build_graph(checkpointer), ctx, settings)
 
 

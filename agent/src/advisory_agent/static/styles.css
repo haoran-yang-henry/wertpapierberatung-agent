@@ -18,9 +18,7 @@ h3 { font-size: 14px; margin: 0; }
 .logo { font-size: 22px; color: #6fd3d9; }
 .title { font-weight: 650; font-size: 16px; }
 .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.amount-label { color: #dbe6f1; font-size: 12px; }
-.actions select, .actions input { height: 32px; border-radius: 6px; border: 1px solid #36506d; background: #183552; color: #fff; padding: 0 8px; }
-.actions input { width: 100px; }
+.actions select { height: 32px; border-radius: 6px; border: 1px solid #36506d; background: #183552; color: #fff; padding: 0 8px; }
 
 .btn { height: 32px; padding: 0 14px; border-radius: 6px; border: 1px solid var(--line); background: #fff; color: var(--ink); cursor: pointer; font: inherit; font-weight: 550; }
 .btn:hover { border-color: var(--accent); }
@@ -51,6 +49,7 @@ h3 { font-size: 14px; margin: 0; }
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; font-weight: 550; }
+.facts dd.missing { color: var(--warn); }
 .kchips { display: flex; gap: 4px; flex-wrap: wrap; }
 .kchip { font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--ok-soft); color: var(--ok); }
 .flash { animation: flash 1.6s ease-out; }
@@ -112,6 +111,33 @@ h3 { font-size: 14px; margin: 0; }
 #chatInput:disabled { background: #f4f6f9; }
 .btn.icon { width: 36px; height: 36px; padding: 0; display: grid; place-items: center; color: var(--muted); flex: none; }
 .btn.icon:hover:not(:disabled) { color: var(--accent); }
+
+/* „+“-Menü: Notiz und Capability Interface (MCP-Server, Skills, Plugins) */
+.plus { position: relative; flex: none; }
+.plus-menu { position: absolute; bottom: calc(100% + 8px); left: 0; width: 380px; max-height: 62vh; overflow: auto; z-index: 30;
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 10px 28px rgba(15, 39, 66, .16); padding: 6px; }
+.plus-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: 6px; background: none;
+  font: inherit; color: var(--ink); text-align: left; cursor: pointer; }
+.plus-item:hover:not(:disabled) { background: var(--accent-soft); }
+.plus-item:disabled { color: var(--muted); cursor: default; }
+.plus-ico { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; background: var(--bg); color: var(--accent); flex: none; }
+.plus-menu .sub { display: block; color: var(--muted); font-size: 11.5px; font-weight: 400; }
+.plus-head { margin: 6px 10px 2px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 11px; font-weight: 700;
+  letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.plus-group summary { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 7px 10px; border-radius: 6px;
+  cursor: pointer; list-style: none; }
+.plus-group summary::-webkit-details-marker { display: none; }
+.plus-group summary::before { content: "▸"; color: var(--muted); margin-right: 2px; }
+.plus-group[open] summary::before { content: "▾"; }
+.plus-group summary b { flex: 1; }
+.plus-group summary .sub { display: inline; }
+.plus-group summary:hover { background: var(--accent-soft); }
+.plus-group ul { list-style: none; margin: 0 0 4px; padding: 0; }
+.plus-entry { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 5px 10px 5px 26px; font-size: 12.5px; }
+.plus-entry.reserved { color: var(--muted); }
+.plus-entry.reserved .sub { display: inline; }
+.plus-foot { margin: 6px 4px 2px; padding: 8px 6px 2px; border-top: 1px solid var(--line); font-size: 11.5px; color: var(--muted); }
+.plus-wait { margin: 8px 10px; }
 .bubble.note { max-width: 72%; }
 .bubble.note .clip { font-size: 13px; }
 .note-preview { margin-top: 4px; font-size: 12px; opacity: .78; max-height: 4.4em; overflow: hidden; }
@@ -327,6 +353,9 @@ table.changes { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .profile-meta { margin-top: 8px; font-size: 11px; color: var(--muted); }
 .edit-target { margin: 12px 0 0; border: 1px solid var(--line); border-radius: 6px; display: grid; gap: 8px; }
 .edit-target .hint { margin: 0; }
+.edit-amount { margin: 0 0 12px; border: 1px solid var(--line); border-radius: 6px; display: grid; gap: 6px; }
+.edit-amount label { display: grid; gap: 4px; max-width: 220px; }
+.edit-amount .hint { margin: 0; }
 .edit-group { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
 .edit-label { width: 100%; font-size: 12px; color: var(--muted); }
 .check { display: inline-flex; gap: 4px; align-items: center; }

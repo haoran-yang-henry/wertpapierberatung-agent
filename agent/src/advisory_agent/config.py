@@ -14,6 +14,7 @@ class AgentSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ROOT_ENV, extra="ignore")
 
     core_url: str = "http://localhost:8000"
+    mcp_url: str = "http://localhost:8200/mcp"  # MCP-Server „advisory-core“ (lesende Tools)
     database_url: str = "postgresql://advisor:advisor@localhost:5432/advisor"
     agent_checkpointer: Literal["postgres", "memory"] = "postgres"
     anthropic_api_key: SecretStr | None = None

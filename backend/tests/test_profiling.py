@@ -184,3 +184,15 @@ async def test_approving_advisor_comes_from_the_session(core):
         await core.sessions.advisor_for(session.id, "B-999")
     with pytest.raises(InvariantViolation):
         await core.sessions.advisor_for(None)
+
+
+def test_seed_profiles_carry_no_test_annotations():
+    """Bemerkungen wandern in jede neue Profilversion und ins LLM: Testhinweise gehören in Doku/Tests, nicht in Kundendaten."""
+    import json
+    from pathlib import Path
+
+    import advisory
+
+    seed = json.loads((Path(advisory.__file__).parent / "data" / "clients.json").read_text(encoding="utf-8"))
+    remarks = [r for profile in seed["profiles"] for r in profile.get("remarks") or []]
+    assert len(seed["profiles"]) >= 2 and not [r for r in remarks if "test" in r.lower()]
