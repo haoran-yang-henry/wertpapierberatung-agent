@@ -1,20 +1,39 @@
 #!/usr/bin/env bash
 # Deployt den Prototyp als einen Cloud-Run-Dienst: Advisory Core, MCP-Server und Agent Service in einem Container,
-# Daten im Speicher, höchstens eine Instanz (README → Deployment).
+# Daten im Speicher, höchstens eine Instanz (docs/deployment.md).
 #
-# Voraussetzungen: gcloud (angemeldet, Projekt gesetzt), Docker, .env mit ANTHROPIC_API_KEY.
+# Voraussetzungen: gcloud (angemeldet), Docker, .env mit ANTHROPIC_API_KEY.
 # Idempotent: legt Artifact-Registry-Repository, Dienstkonto und Secrets nur an, wenn sie fehlen.
 #
-# Optional: PROJECT, REGION (europe-west1), SERVICE (advisory-prototype), REPOSITORY (advisory),
+# Projekt: PROJECT, sonst GCP_PROJECT aus .env, sonst das Standardprojekt von gcloud.
+# Optional: REGION (europe-west1), SERVICE (advisory-prototype), REPOSITORY (advisory),
 #           PAGES_ORIGIN (Standard: https://<owner>.github.io aus dem Git-Remote)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Wert aus .env nur in eine Pipe oder Variable schreiben, nie ins Terminal
+env_value() {
+  [ -f .env ] || return 0
+  python3 - "$1" <<'PY'
+import sys
+from pathlib import Path
+for line in Path(".env").read_text(encoding="utf-8").splitlines():
+    key, sep, value = line.partition("=")
+    if sep and key.strip() == sys.argv[1]:
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        sys.stdout.write(value)
+        break
+PY
+}
+
+PROJECT=${PROJECT:-$(env_value GCP_PROJECT)}
 PROJECT=${PROJECT:-$(gcloud config get-value project 2>/dev/null)}
 REGION=${REGION:-europe-west1}
 SERVICE=${SERVICE:-advisory-prototype}
 REPOSITORY=${REPOSITORY:-advisory}
-[ -n "$PROJECT" ] || { echo "Kein GCP-Projekt: gcloud config set project <id> oder PROJECT=<id>" >&2; exit 1; }
+[ -n "$PROJECT" ] || { echo "Kein GCP-Projekt: PROJECT=<id>, GCP_PROJECT in .env oder gcloud config set project <id>" >&2; exit 1; }
 owner=$(git remote get-url origin | sed -E 's#^(https://github\.com/|git@github\.com:)([^/]+)/.*#\2#' | tr '[:upper:]' '[:lower:]')
 PAGES_ORIGIN=${PAGES_ORIGIN:-https://${owner}.github.io}
 SA_NAME="${SERVICE}-run"
@@ -43,21 +62,6 @@ run artifacts repositories describe "$REPOSITORY" --location "$REGION" >/dev/nul
 run iam service-accounts describe "$SA" >/dev/null 2>&1 ||
   retry 6 run iam service-accounts create "$SA_NAME" --display-name "KI-Wertpapierberatung (Cloud Run)"
 
-# Wert aus .env nur in eine Pipe schreiben, nie ins Terminal
-env_value() {
-  python3 - "$1" <<'PY'
-import sys
-from pathlib import Path
-for line in Path(".env").read_text(encoding="utf-8").splitlines():
-    key, sep, value = line.partition("=")
-    if sep and key.strip() == sys.argv[1]:
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
-        sys.stdout.write(value)
-        break
-PY
-}
 secret_exists() { run secrets describe "$1" >/dev/null 2>&1; }
 create_key_secret() {
   secret_exists "$KEY_SECRET" ||
@@ -108,4 +112,4 @@ if [ -n "$new_code" ]; then
 else
   echo "Zugangscode: gcloud secrets versions access latest --secret $CODE_SECRET --project $PROJECT"
 fi
-echo "GitHub Pages: gh variable set AGENT_API_URL --body \"$url\"   (README → Deployment)"
+echo "GitHub Pages: gh variable set AGENT_API_URL --body \"$url\"   (docs/deployment.md)"
