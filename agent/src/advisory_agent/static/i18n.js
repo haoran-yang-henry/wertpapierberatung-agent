@@ -20,6 +20,17 @@ const EN = {
   "Keine Sitzung": "No session",
   "Beratungsstatus": "Consultation status",
   "Sitzungen": "Sessions",
+  "Dokumentation": "Documentation",
+  "Beratungsdokumentation dieser Sitzung herunterladen (HTML, deutsch, druckfertig)":
+    "Download the advisory documentation of this session (HTML, in German, print-ready)",
+  "Dokumentation nicht verfügbar: {error}": "Documentation not available: {error}",
+  // Zugangscode im öffentlichen Deployment
+  "Zugangscode": "Access code",
+  "Dieser Prototyp ist geschützt. Bitte den Zugangscode eingeben.": "This prototype is protected. Please enter the access code.",
+  "Der Zugangscode ist nicht mehr gültig.": "The access code is no longer valid.",
+  "Der Zugangscode ist falsch.": "The access code is wrong.",
+  "Agent-Dienst nicht erreichbar.": "Agent service not reachable.",
+  "Weiter": "Continue",
   "Beratung": "Consultation",
   "Bestätigung öffnen": "Open confirmation",
   "Neue Sitzung": "New session",

@@ -1,0 +1,42 @@
+name: Pages
+
+# Oberfläche als statische Seite auf GitHub Pages; der Agent Service läuft auf Cloud Run (README → Deployment).
+# Voraussetzungen: Settings → Pages → Source „GitHub Actions“ und die Repository-Variable AGENT_API_URL
+# (URL des Cloud-Run-Dienstes). Ohne die Variable wird der Job übersprungen.
+on:
+  push:
+    branches: [main]
+    paths:
+      - agent/src/advisory_agent/static/**
+      - scripts/build-pages.sh
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: vars.AGENT_API_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/build-pages.sh _site "$AGENT_API_URL"
+        env:
+          AGENT_API_URL: ${{ vars.AGENT_API_URL }}
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v5

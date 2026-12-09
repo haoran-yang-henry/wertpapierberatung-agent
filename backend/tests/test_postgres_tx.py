@@ -104,3 +104,19 @@ async def test_parallel_confirmations_confirm_a_recommendation_once(pg_core):
         assert sorted(r.status_code for r in responses) == [200, 409]
         events = (await api.get("/api/v1/audit/events", params={"session_id": sid})).json()
     assert [e["body"]["event_type"] for e in events].count("RECOMMENDATION_CONFIRMED") == 1
+
+
+async def test_documentation_reads_postgres_records(pg_core):
+    """Beratungsdokumentation aus Postgres: Freigaben (eigene Tabelle) und Audit-Zeilen der Sitzung."""
+    from decimal import Decimal
+
+    from golden import start_session
+
+    sid = await start_session(pg_core)
+    [single] = await pg_core.suitability.assess(client_id="1024", product_ids=["prd-c"], amount_eur=Decimal(50000),
+                                                session_id=sid, purpose="ASSESSMENT")
+    await pg_core.suitability.review(single.id, session_id=sid, client_id="1024", advisor_id="B-001")
+    async with _client(pg_core) as api:
+        r = await api.get(f"/api/v1/advisory-sessions/{sid}/documentation")
+    assert r.status_code == 200 and "Prüfergebnis bestätigt am" in r.text and "Technologie-ETF C" in r.text
+    assert "Hash-Kette intakt" in r.text and "SUITABILITY_REVIEWED" in r.text

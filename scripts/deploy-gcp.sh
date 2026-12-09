@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Deployt den Prototyp als einen Cloud-Run-Dienst: Advisory Core, MCP-Server und Agent Service in einem Container,
+# Daten im Speicher, höchstens eine Instanz (README → Deployment).
+#
+# Voraussetzungen: gcloud (angemeldet, Projekt gesetzt), Docker, .env mit ANTHROPIC_API_KEY.
+# Idempotent: legt Artifact-Registry-Repository, Dienstkonto und Secrets nur an, wenn sie fehlen.
+#
+# Optional: PROJECT, REGION (europe-west1), SERVICE (advisory-prototype), REPOSITORY (advisory),
+#           PAGES_ORIGIN (Standard: https://<owner>.github.io aus dem Git-Remote)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+PROJECT=${PROJECT:-$(gcloud config get-value project 2>/dev/null)}
+REGION=${REGION:-europe-west1}
+SERVICE=${SERVICE:-advisory-prototype}
+REPOSITORY=${REPOSITORY:-advisory}
+[ -n "$PROJECT" ] || { echo "Kein GCP-Projekt: gcloud config set project <id> oder PROJECT=<id>" >&2; exit 1; }
+owner=$(git remote get-url origin | sed -E 's#^(https://github\.com/|git@github\.com:)([^/]+)/.*#\2#' | tr '[:upper:]' '[:lower:]')
+PAGES_ORIGIN=${PAGES_ORIGIN:-https://${owner}.github.io}
+SA_NAME="${SERVICE}-run"
+SA="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
+KEY_SECRET="${SERVICE}-anthropic-api-key"
+CODE_SECRET="${SERVICE}-access-code"
+IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/${REPOSITORY}/${SERVICE}:$(git rev-parse --short HEAD)-$(date -u +%Y%m%d%H%M%S)"
+run() { gcloud --project "$PROJECT" "$@"; }
+# In einem neuen Projekt greifen frisch aktivierte APIs und neue Dienstkonten oft erst nach ein, zwei Minuten
+retry() {
+  local attempts=$1 i
+  shift
+  for ((i = 1; i <= attempts; i++)); do
+    "$@" && return 0
+    if [ "$i" -lt "$attempts" ]; then echo "… neuer Versuch in $((i * 10)) s" >&2; sleep $((i * 10)); fi
+  done
+  return 1
+}
+
+echo "Projekt $PROJECT · Region $REGION · Dienst $SERVICE · Oberfläche $PAGES_ORIGIN"
+run services enable run.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com iam.googleapis.com
+
+run artifacts repositories describe "$REPOSITORY" --location "$REGION" >/dev/null 2>&1 ||
+  retry 6 run artifacts repositories create "$REPOSITORY" --repository-format docker --location "$REGION" \
+    --description "KI-Wertpapierberatung (Prototyp)"
+run iam service-accounts describe "$SA" >/dev/null 2>&1 ||
+  retry 6 run iam service-accounts create "$SA_NAME" --display-name "KI-Wertpapierberatung (Cloud Run)"
+
+# Wert aus .env nur in eine Pipe schreiben, nie ins Terminal
+env_value() {
+  python3 - "$1" <<'PY'
+import sys
+from pathlib import Path
+for line in Path(".env").read_text(encoding="utf-8").splitlines():
+    key, sep, value = line.partition("=")
+    if sep and key.strip() == sys.argv[1]:
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        sys.stdout.write(value)
+        break
+PY
+}
+secret_exists() { run secrets describe "$1" >/dev/null 2>&1; }
+create_key_secret() {
+  secret_exists "$KEY_SECRET" ||
+    env_value ANTHROPIC_API_KEY | run secrets create "$KEY_SECRET" --replication-policy automatic --data-file=-
+}
+create_code_secret() {
+  secret_exists "$CODE_SECRET" ||
+    printf '%s' "$new_code" | run secrets create "$CODE_SECRET" --replication-policy automatic --data-file=-
+}
+if ! secret_exists "$KEY_SECRET"; then
+  [ -n "$(env_value ANTHROPIC_API_KEY | head -c 1)" ] || { echo "ANTHROPIC_API_KEY fehlt in .env" >&2; exit 1; }
+  retry 6 create_key_secret
+fi
+new_code=""
+if ! secret_exists "$CODE_SECRET"; then
+  new_code=$(python3 -c 'import secrets; print(secrets.token_urlsafe(9))')
+  retry 6 create_code_secret
+fi
+for secret in "$KEY_SECRET" "$CODE_SECRET"; do
+  retry 6 run secrets add-iam-policy-binding "$secret" --member "serviceAccount:$SA" \
+    --role roles/secretmanager.secretAccessor --condition None >/dev/null
+done
+
+gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+docker build --platform linux/amd64 -t "$IMAGE" .
+retry 3 docker push "$IMAGE"
+
+envfile=$(mktemp)
+trap 'rm -f "$envfile"' EXIT
+python3 - "$PAGES_ORIGIN" > "$envfile" <<'PY'
+import json, sys
+print("CORS_ORIGINS: %s" % json.dumps(json.dumps([sys.argv[1]])))
+print('LLM_OFFLINE: "false"')
+PY
+
+# Eine Instanz: Daten liegen im Speicher. CPU immer zugeteilt: Läufe arbeiten nach einem Verbindungsabbruch weiter.
+retry 3 run run deploy "$SERVICE" --region "$REGION" --image "$IMAGE" --service-account "$SA" --allow-unauthenticated \
+  --port 8080 --cpu 1 --memory 1Gi --concurrency 80 --timeout 3600 \
+  --min-instances 0 --max-instances 1 --no-cpu-throttling --cpu-boost \
+  --env-vars-file "$envfile" \
+  --set-secrets "ANTHROPIC_API_KEY=${KEY_SECRET}:latest,ACCESS_CODE=${CODE_SECRET}:latest"
+
+url=$(run run services describe "$SERVICE" --region "$REGION" --format 'value(status.url)')
+echo
+echo "Agent Service und Oberfläche: $url"
+if [ -n "$new_code" ]; then
+  echo "Zugangscode (neu, in Secret Manager: $CODE_SECRET): $new_code"
+else
+  echo "Zugangscode: gcloud secrets versions access latest --secret $CODE_SECRET --project $PROJECT"
+fi
+echo "GitHub Pages: gh variable set AGENT_API_URL --body \"$url\"   (README → Deployment)"

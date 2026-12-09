@@ -20,6 +20,7 @@ from advisory.audit.api import router as audit_router
 from advisory.catalog.api import router as catalog_router
 from advisory.config import Settings
 from advisory.container import Container, build_container
+from advisory.documentation.api import router as documentation_router
 from advisory.infrastructure.write_middleware import WriteTransactionMiddleware
 from advisory.knowledge.api import router as knowledge_router
 from advisory.profiling.api import router as profiling_router
@@ -74,7 +75,7 @@ def create_app(settings: Settings | None = None, container: Container | None = N
         return problem(503, "Datenbank nicht verfügbar", "Bitte versuchen Sie es erneut", "database-unavailable", request.url.path)
 
     for r in (catalog_router, profiling_router, suitability_router, recommendation_router, sessions_router,
-              audit_router, knowledge_router):
+              audit_router, knowledge_router, documentation_router):
         app.include_router(r, prefix=API)
 
     @app.get("/health", tags=["Ops"])

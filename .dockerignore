@@ -1,0 +1,19 @@
+# Ins Image gehören nur Core, MCP-Server, Agent Service und das Startskript (siehe Dockerfile).
+# Nie ins Image: .env (API-Schlüssel), docu/ und agent.md (lokal, nicht veröffentlicht).
+.env
+docu
+agent.md
+.git
+.github
+.venv
+.vscode
+.claude
+**/__pycache__
+**/.pytest_cache
+.ruff_cache
+**/tests
+e2e
+infra
+node_modules
+test-results
+playwright-report

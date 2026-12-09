@@ -14,6 +14,7 @@ from advisory.audit.service import AuditService
 from advisory.catalog.domain import ProductCatalog
 from advisory.catalog.service import load_catalog
 from advisory.config import Settings
+from advisory.documentation.service import DocumentationService
 from advisory.infrastructure import stores
 from advisory.infrastructure.embeddings import BgeM3Embeddings
 from advisory.infrastructure.migrate import upgrade_schema
@@ -42,6 +43,7 @@ class Container:
     knowledge: KnowledgeService
     sessions: SessionService
     audit: AuditService
+    documentation: DocumentationService
     uow: Any = None  # Unit of Work je schreibendem Request (WriteTransactionMiddleware)
     idempotency: Any = None
     pool: Any = None
@@ -113,9 +115,11 @@ async def build_container(settings: Settings | None = None) -> Container:
     recommendations = RecommendationService(store, bus, catalog, profiling, suitability, knowledge, sessions, weights)
     audit = AuditService(audit_log)
     bus.subscribe(audit.on_event)  # jedes Domain Event landet in der Hash-Kette
+    documentation = DocumentationService(sessions, profiling, suitability, recommendations, audit, clock)
 
     c = Container(settings=settings, clock=clock, bus=bus, catalog=catalog, profiling=profiling,
                   suitability=suitability, recommendations=recommendations, knowledge=knowledge,
-                  sessions=sessions, audit=audit, uow=uow, idempotency=idempotency, pool=pool, memory=memory)
+                  sessions=sessions, audit=audit, documentation=documentation, uow=uow, idempotency=idempotency,
+                  pool=pool, memory=memory)
     await c.seed()
     return c
