@@ -19,6 +19,16 @@ h3 { font-size: 14px; margin: 0; }
 .title { font-weight: 650; font-size: 16px; }
 .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .actions select { height: 32px; border-radius: 6px; border: 1px solid #36506d; background: #183552; color: #fff; padding: 0 8px; }
+/* Sprachwahl DE | EN: Segmentschalter im Stil der Kundenauswahl; die gewählte Sprache ist aria-pressed */
+.lang-switch { display: inline-flex; height: 32px; border: 1px solid #36506d; border-radius: 6px; overflow: hidden; background: #183552; }
+.lang-switch button { border: 0; background: transparent; color: #c5d3e2; font: inherit; font-size: 12px; font-weight: 600; letter-spacing: .04em; padding: 0 10px; cursor: pointer; }
+.lang-switch button + button { border-left: 1px solid #36506d; }
+.lang-switch button:hover { color: #fff; }
+.lang-switch button[aria-pressed="true"] { background: var(--accent); color: #fff; cursor: default; }
+.lang-switch button:focus-visible { outline: 2px solid #6fd3d9; outline-offset: -2px; }
+/* Englische Oberfläche: Begründung und Prüfergebnis bleiben als formale Beratungsdokumentation deutsch */
+.tag.doc-lang { display: inline-block; margin-left: 8px; padding: 0 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg);
+  color: var(--muted); font-size: 10.5px; font-weight: 550; line-height: 16px; vertical-align: 1px; white-space: nowrap; }
 
 .btn { height: 32px; padding: 0 14px; border-radius: 6px; border: 1px solid var(--line); background: #fff; color: var(--ink); cursor: pointer; font: inherit; font-weight: 550; }
 .btn:hover { border-color: var(--accent); }
@@ -326,6 +336,7 @@ table.changes { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .fd-sum { color: var(--muted); margin: 4px 0 0; }
 .fd-quote { margin: 6px 0 0; font-style: italic; }
 .fd-quote::before { content: "„"; } .fd-quote::after { content: "“"; }
+.fd-quote:lang(en)::before { content: "“"; } .fd-quote:lang(en)::after { content: "”"; }  /* Belegzitate (.changes .quote) bleiben deutsch */
 .fd-items { margin: 6px 0 0; padding-left: 18px; }
 .fd-items li + li { margin-top: 2px; }
 .fd-runtime { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line); font-size: 11px; color: var(--muted); }

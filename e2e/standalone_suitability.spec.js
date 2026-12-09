@@ -24,7 +24,16 @@ test("advisor checks a product against a manually edited customer profile", asyn
   await expect(page.locator("#profileCard")).toContainText("5 Jahre");
   await expect(page.locator("#amountValue")).toHaveText("20.000 €");
 
-  await page.locator("#chatInput").fill("Prüfe die Geeignetheit von Aktien-ETF.");
+  // Vorschlag „Prüfe die Geeignetheit von …“ füllt das Eingabefeld; ohne Produktname kommt eine Rückfrage mit Katalog
+  const assessChip = page.getByRole("button", { name: "Prüfe die Geeignetheit von …" });
+  await assessChip.click();
+  await expect(page.locator("#chatInput")).toHaveValue("Prüfe die Geeignetheit von ");
+  await page.getByRole("button", { name: "Senden" }).click();
+  await expect(page.locator(".bubble.agent").last()).toContainText("Ihre Nachricht nennt aber keines");
+  await expect(page.locator(".clarify").last().getByRole("button")).toHaveText(
+    ["Nachhaltigkeitsfonds A", "Mischfonds B", "Technologie-ETF C", "Anleihefonds D"]);
+  await assessChip.click();
+  await page.locator("#chatInput").pressSequentially("Aktien-ETF.");
   await page.getByRole("button", { name: "Senden" }).click();
   const card = page.locator(".assessment-case");
   await expect(card).toContainText("20.000 €");

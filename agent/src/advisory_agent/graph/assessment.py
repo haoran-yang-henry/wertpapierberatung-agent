@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from advisory_agent.graph.events import audit, emit, step
 from advisory_agent.graph.state import AdvisoryState, AgentContext
+from advisory_agent.i18n import lang_of, tr
 from advisory_agent.llm import LLMGateway, parse_structured, task_prompt
 
 ASSESSMENT_STEPS = ["research_assessment", "run_assessment", "explain_assessment", "confirm_assessment"]
@@ -25,6 +26,8 @@ class AssessmentExplanation(BaseModel):
 
 
 def _rule_sentence(rule: dict) -> str:
+    """Satz der Erläuterung. Sie bleibt in jeder Oberflächensprache deutsch: Sie gehört zur Prüfungsdokumentation und
+    zitiert Kriterien und Details aus dem Core."""
     phrasing = {
         ("R-01", "FAIL"): "Das Produkt überschreitet das zulässige Risikoniveau des Kunden.",
         ("R-02", "PASS"): "Der Anlagehorizont passt.",
@@ -41,7 +44,8 @@ async def research_assessment(state: AdvisoryState, runtime: R) -> dict:
         core.search_regulations("Anlagehorizont Mindesthaltedauer Haltedauer Kap. 3.3", 3),
     )
     sources = list({hit["id"]: hit for ranking in rankings for hit in ranking}.values())
-    return {"standalone_assessment": {"sources": sources}, "__summary__": f"{len(sources)} Fundstellen"}
+    return {"standalone_assessment": {"sources": sources},
+            "__summary__": tr(lang_of(state), f"{len(sources)} Fundstellen", f"{len(sources)} references")}
 
 
 @step("run_assessment")
@@ -96,10 +100,15 @@ async def confirm_assessment(state: AdvisoryState, runtime: R) -> dict:
     await audit(runtime, "HITL_DECIDED", state["session_id"],
                 {**decision, "kind": "confirm_assessment", "assessment_id": assessment["id"],
                  "advisor_id": runtime.context.advisor_id})
+    lang = lang_of(state)
     if decision.get("decision") == "CANCEL":
-        return {"answer": "Die Prüfung bleibt ohne Beraterbestätigung gespeichert.", "__summary__": "Nicht bestätigt"}
+        return {"answer": tr(lang, "Die Prüfung bleibt ohne Beraterbestätigung gespeichert.",
+                             "The assessment remains saved without advisor confirmation."),
+                "__summary__": tr(lang, "Nicht bestätigt", "Not confirmed")}
     review = await runtime.context.core.review_assessment(assessment["id"], state["session_id"])
     case = {**case, "review": review}
     emit("result", {"type": "standalone_assessment", "payload": case})
-    return {"standalone_assessment": case, "answer": "Die Prüfung wurde bestätigt und im Audit dokumentiert.",
-            "__summary__": "Prüfergebnis bestätigt"}
+    return {"standalone_assessment": case,
+            "answer": tr(lang, "Die Prüfung wurde bestätigt und im Audit dokumentiert.",
+                         "The assessment was confirmed and recorded in the audit trail."),
+            "__summary__": tr(lang, "Prüfergebnis bestätigt", "Assessment confirmed")}

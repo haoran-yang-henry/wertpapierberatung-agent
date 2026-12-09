@@ -11,6 +11,7 @@ import json
 import os
 import random
 import socket
+from contextlib import aclosing
 from typing import Any
 
 import httpx
@@ -250,6 +251,59 @@ async def test_session_is_free_as_soon_as_the_stream_has_ended():
     first = await runs.start("ses-race", prepare, kind="message")
     assert [ev.event async for ev in first.follow()] == ["run_completed"]
     await runs.start("ses-race", prepare, kind="message")  # vorher: SessionBusy, weil die Sperre noch gehalten wurde
+    await runs.wait_idle()
+
+
+async def _payload(value: dict[str, Any]) -> dict[str, Any]:
+    return value
+
+
+async def _until(run, event: str) -> None:
+    async with aclosing(run.follow()) as events:
+        async for ev in events:
+            if ev.event == event:
+                return
+
+
+async def test_resume_right_after_interrupt_waits_for_the_run_to_settle():
+    """Regression (durability.spec.js mit Postgres, sporadisch 409): Der Berater bestätigt direkt nach ``interrupt``,
+    während der Lauf noch Audit, Protokoll und Freigabe erledigt. Der neue Lauf wartet jetzt auf das Ende des alten."""
+    bookkeeping = asyncio.Event()
+
+    async def drive(session_id: str, payload: Any, run_id: str):
+        if not payload.get("resume"):
+            yield ServerSentEvent(event="interrupt", data={"interrupt_id": "i-1", "kind": "confirm_selection"})
+            await bookkeeping.wait()  # HITL_REQUESTED, AGENT_RUN_COMPLETED, Trace …
+        yield ServerSentEvent(event="run_completed", data={"run_id": run_id, "status": "COMPLETED"})
+
+    runs = RunManager(drive, _SlowReleaseLock())
+    first = await runs.start("ses-hitl", lambda: _payload({}), kind="message")
+    await _until(first, "interrupt")
+    resume = asyncio.create_task(runs.start("ses-hitl", lambda: _payload({"resume": True}), kind="resume"))
+    await asyncio.sleep(0.02)
+    assert not resume.done()  # vorher: sofort SessionBusy → 409 „In dieser Sitzung läuft bereits eine Anfrage“
+    bookkeeping.set()
+    second = await resume
+    assert first.done and [ev.event async for ev in second.follow()] == ["run_completed"]
+    await runs.wait_idle()
+
+
+@pytest.mark.parametrize("last", ["step_started", "interrupt"])
+async def test_busy_session_is_still_rejected(last):
+    """Arbeitet der Graph noch (step_started) oder dauert der Abschluss länger als settle_timeout: weiter 409."""
+    release = asyncio.Event()
+
+    async def drive(session_id: str, payload: Any, run_id: str):
+        yield ServerSentEvent(event=last, data={})
+        await release.wait()
+        yield ServerSentEvent(event="run_completed", data={"run_id": run_id, "status": "COMPLETED"})
+
+    runs = RunManager(drive, MemorySessionLock(), settle_timeout=0.05)
+    first = await runs.start("ses-busy", lambda: _payload({}), kind="message")
+    await _until(first, last)
+    with pytest.raises(SessionBusy):
+        await runs.start("ses-busy", lambda: _payload({}), kind="message")
+    release.set()
     await runs.wait_idle()
 
 

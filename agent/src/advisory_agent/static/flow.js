@@ -3,17 +3,18 @@
  * Topologie: GET /agent/graph liefert Knoten und Kanten des kompilierten Graphen, dazu je Knoten die Art (KI, Fachlogik,
  * Recherche, Berater) und die eingesetzte Technik. Der Pfad entsteht aus denselben SSE-Ereignissen, die Chat und
  * Ergebniskarten aufbauen – live oder aus dem gespeicherten Gesprächsverlauf. Ein Turn ist eine Eingabe des Beraters
- * samt Fortsetzungen nach Bestätigungen. Nutzt $, el und openRecord aus app.js.
+ * samt Fortsetzungen nach Bestätigungen. Nutzt $, el und openRecord aus app.js, Texte über t() aus i18n.js.
  */
 "use strict";
 
 const Flow = (() => {
+  const tr = t;  // Übersetzung; „t“ steht in diesem Modul für den Turn
   const NS = "http://www.w3.org/2000/svg";
   const COL = 128, ROW = 38, NW = 108, NH = 28, PX = 10, PY = 12;
-  const INTENT_DE = { RECOMMEND: "Empfehlung", SELECT: "Auswahl", ASSESS: "Einzelprüfung", QUESTION: "Rückfrage",
-    EXTRACT_PROFILE: "Notiz (F01)", OUT_OF_SCOPE: "Klärung" };
-  const STATE_DE = { active: "läuft", done: "erledigt", wait: "wartet auf den Berater", failed: "abgebrochen" };
-  const TURN_DE = { RUNNING: "läuft", COMPLETED: "abgeschlossen", INTERRUPTED: "wartet auf Bestätigung", FAILED: "abgebrochen" };
+  const INTENT_TEXT = { RECOMMEND: tr("Empfehlung"), SELECT: tr("Auswahl"), ASSESS: tr("Einzelprüfung"), QUESTION: tr("Rückfrage"),
+    EXTRACT_PROFILE: tr("Notiz (F01)"), OUT_OF_SCOPE: tr("Klärung") };
+  const STATE_TEXT = { active: tr("läuft"), done: tr("erledigt"), wait: tr("wartet auf den Berater"), failed: tr("abgebrochen") };
+  const TURN_TEXT = { RUNNING: tr("läuft"), COMPLETED: tr("abgeschlossen"), INTERRUPTED: tr("wartet auf Bestätigung"), FAILED: tr("abgebrochen") };
   const TURN_MARK = { RUNNING: "●", COMPLETED: "✓", INTERRUPTED: "‖", FAILED: "✗" };
   const F = { nodes: new Map(), edges: new Set(), els: new Map(), edgeEls: new Map(), kinds: {}, turns: [], cur: null,
     pinned: null, selected: null, frame: 0, svg: null, edgeGroup: null, config: null };
@@ -28,7 +29,7 @@ const Flow = (() => {
   const size = (id) => terminal(id) ? [52, 20] : [NW, NH];
   const cx = (pos) => PX + pos[0] * COL + COL / 2;
   const cy = (pos) => PY + pos[1] * ROW + NH / 2;
-  const fmtMs = (ms) => ms < 1000 ? `${ms} ms` : `${(ms / 1000).toLocaleString("de-DE", { maximumFractionDigits: 1 })} s`;
+  const fmtMs = (ms) => ms < 1000 ? `${ms} ms` : `${(ms / 1000).toLocaleString(LOCALE, { maximumFractionDigits: 1 })} s`;
   const shown = () => F.pinned || F.turns.at(-1) || null;
 
   // ---------------------------------------------------------------- Kantenführung
@@ -120,12 +121,12 @@ const Flow = (() => {
     F.edgeGroup = svg("g", { class: "fedges" }, edges.map((e) => {
       const key = `${e.source}>${e.target}`;
       const path = svg("path", { class: `fedge${e.conditional ? " cond" : ""}`, d: route(e), "marker-end": "url(#fa)" },
-        svg("title", {}, `${e.source} → ${e.target}${e.conditional ? " (bedingt)" : ""}`));
+        svg("title", {}, `${e.source} → ${e.target}${e.conditional ? ` (${tr("bedingt")})` : ""}`));
       F.edgeEls.set(key, path);
       return path;
     }));
     F.svg = svg("svg", { viewBox: `0 0 ${width} ${height}`, class: "flow-svg", role: "group",
-      "aria-label": "LangGraph des Beratungsagenten mit dem Pfad des gewählten Turns" },
+      "aria-label": tr("LangGraph des Beratungsagenten mit dem Pfad des gewählten Turns") },
     svg("defs", {}, marker("fa"), marker("fa-hot")), svg("g", { class: "flanes" }, lanes), F.edgeGroup,
     svg("g", { class: "fnodes" }, [...F.nodes.values()].map(nodeEl)));
     $("#flowBox").replaceChildren(F.svg);
@@ -133,11 +134,11 @@ const Flow = (() => {
 
   async function load() {
     const [topo, config] = await Promise.all([api("/agent/graph"), api("/agent/config").catch(() => null)]);
-    if (!Array.isArray(topo?.nodes)) throw new Error("der Agent-Dienst liefert keine Topologie (ältere Version)");
+    if (!Array.isArray(topo?.nodes)) throw new Error(tr("der Agent-Dienst liefert keine Topologie (ältere Version)"));
     F.config = config;
     build(topo);
     $("#flowLegend").replaceChildren(...Object.entries(F.kinds).map(([k, label]) => el("span", { class: `kind-chip k-${k}` }, label)),
-      el("span", { class: "legend-edge" }, "gestrichelt = bedingte Kante"));
+      el("span", { class: "legend-edge" }, tr("gestrichelt = bedingte Kante")));
     paint();
   }
 
@@ -194,7 +195,7 @@ const Flow = (() => {
       let t = F.turns.at(-1);
       if (!resumed) {
         const input = d.input || {};
-        t = { n: F.turns.length + 1, title: input.attachment ? "Gesprächsnotiz (F01)" : input.message || null,
+        t = { n: F.turns.length + 1, title: input.attachment ? tr("Gesprächsnotiz (F01)") : input.message || null,
           started: d.started_at || null, intent: null, planned: [], nodes: new Map(), seq: [], edges: new Set(), guards: [] };
         F.turns.push(t);
         touch(t, "__start__").state = "done";
@@ -251,31 +252,32 @@ const Flow = (() => {
     const current = shown();
     box.replaceChildren(...(F.turns.length ? F.turns.map((t) => el("button", {
       type: "button", class: `turn ${t.status}${t === current ? " on" : ""}`, "aria-pressed": String(t === current),
-      title: [t.title, TURN_DE[t.status]].filter(Boolean).join(" · "), onclick: () => pin(t),
-    }, el("span", { class: "tm", "aria-hidden": "true" }, TURN_MARK[t.status] || "●"), `${t.n} · ${INTENT_DE[t.intent] || "Turn"}`))
-      : [el("span", { class: "muted" }, "Noch keine Turns in dieser Sitzung")]));
+      title: [t.title, TURN_TEXT[t.status]].filter(Boolean).join(" · "), onclick: () => pin(t),
+    }, el("span", { class: "tm", "aria-hidden": "true" }, TURN_MARK[t.status] || "●"), `${t.n} · ${INTENT_TEXT[t.intent] || "Turn"}`))
+      : [el("span", { class: "muted" }, tr("Noch keine Turns in dieser Sitzung"))]));
     $("#flowFollow").hidden = !F.pinned;
   }
 
   function runtimeLine() {
     const c = F.config;
     if (!c) return null;
-    return el("div", { class: "fd-runtime" }, `LLM ${c.llm_online ? "online" : "offline (Regeln und Vorlagen)"} · Checkpointer ${c.checkpointer}`
-      + ` · Tracing ${c.langfuse_enabled ? "Langfuse" : "aus"}`);
+    return el("div", { class: "fd-runtime" }, `LLM ${c.llm_online ? "online" : tr("offline (Regeln und Vorlagen)")} · Checkpointer ${c.checkpointer}`
+      + ` · Tracing ${c.langfuse_enabled ? "Langfuse" : tr("aus")}`);
   }
 
   function turnSummary(t) {
-    if (!t) return [el("p", { class: "muted" }, "Der Pfad erscheint mit der ersten Nachricht. Knoten anklicken: Technik je Schritt."), runtimeLine()];
+    if (!t) return [el("p", { class: "muted" }, tr("Der Pfad erscheint mit der ersten Nachricht. Knoten anklicken: Technik je Schritt.")), runtimeLine()];
     const steps = [...t.nodes.keys()].filter((id) => !terminal(id)).length;
-    const route = t.intent ? `Router: ${t.intent}${t.confidence != null ? ` · Konfidenz ${Number(t.confidence).toLocaleString("de-DE", { maximumFractionDigits: 2 })}` : ""}`
-      + `${t.router ? ` · ${t.router}` : ""}` : null;
+    const confidence = t.confidence != null
+      ? ` · ${tr("Konfidenz {value}", { value: Number(t.confidence).toLocaleString(LOCALE, { maximumFractionDigits: 2 }) })}` : "";
+    const route = t.intent ? `Router: ${t.intent}${confidence}${t.router ? ` · ${t.router}` : ""}` : null;
     return [
-      el("div", { class: "fd-head" }, el("b", {}, `Turn ${t.n} · ${INTENT_DE[t.intent] || "…"}`),
-        el("span", { class: `turn-status ${t.status}` }, TURN_DE[t.status] || t.status)),
+      el("div", { class: "fd-head" }, el("b", {}, `Turn ${t.n} · ${INTENT_TEXT[t.intent] || "…"}`),
+        el("span", { class: `turn-status ${t.status}` }, TURN_TEXT[t.status] || t.status)),
       t.title ? el("p", { class: "fd-quote" }, t.title) : null,
-      el("div", { class: "fd-sum" }, [`${steps} Knoten durchlaufen`, route, t.audit ? `Audit #${t.audit}` : null].filter(Boolean).join(" · ")),
-      t.trace ? el("a", { href: t.trace, target: "_blank", rel: "noopener" }, "Langfuse-Trace dieses Turns ↗") : null,
-      el("p", { class: "muted" }, "Knoten anklicken: Technik und Ergebnis des Schritts."), runtimeLine(),
+      el("div", { class: "fd-sum" }, [tr("{n} Knoten durchlaufen", { n: steps }), route, t.audit ? `Audit #${t.audit}` : null].filter(Boolean).join(" · ")),
+      t.trace ? el("a", { href: t.trace, target: "_blank", rel: "noopener" }, tr("Langfuse-Trace dieses Turns ↗")) : null,
+      el("p", { class: "muted" }, tr("Knoten anklicken: Technik und Ergebnis des Schritts.")), runtimeLine(),
     ];
   }
 
@@ -289,18 +291,20 @@ const Flow = (() => {
       x.ref ? el("button", { class: "btn small record-ref", onclick: () => openRecord(x.ref) }, x.ref.id) : null);
     box.replaceChildren(...[
       el("div", { class: "fd-head" }, el("span", { class: `kind-chip k-${n.kind}` }, F.kinds[n.kind] || n.kind),
-        el("button", { class: "btn small", onclick: () => select(null), "aria-label": "Knotendetails schließen" }, "×")),
+        el("button", { class: "btn small", onclick: () => select(null), "aria-label": tr("Knotendetails schließen") }, "×")),
       el("div", { class: "fd-title" }, el("b", {}, n.label), el("code", {}, n.id)),
       n.tech ? el("p", { class: "fd-tech" }, n.tech) : null,
-      e ? el("div", { class: "fd-run" }, el("b", {}, `Turn ${t.n}: ${STATE_DE[e.state] || "–"}`),
-        e.ms ? ` · ${fmtMs(e.ms)}` : "", count > 1 ? ` · ${count}× ausgeführt` : "")
-        : el("p", { class: "muted" }, t ? `In Turn ${t.n} nicht durchlaufen.` : "Noch kein Turn in dieser Sitzung."),
-      n.id === "route_intent" && t?.intent ? el("p", { class: "fd-sum" }, `Intent ${t.intent} · Konfidenz ${t.confidence ?? "–"} · ${t.router || ""}`,
+      e ? el("div", { class: "fd-run" }, el("b", {}, `Turn ${t.n}: ${STATE_TEXT[e.state] || "–"}`),
+        e.ms ? ` · ${fmtMs(e.ms)}` : "", count > 1 ? ` · ${tr("{n}× ausgeführt", { n: count })}` : "")
+        : el("p", { class: "muted" }, t ? tr("In Turn {n} nicht durchlaufen.", { n: t.n }) : tr("Noch kein Turn in dieser Sitzung.")),
+      n.id === "route_intent" && t?.intent ? el("p", { class: "fd-sum" },
+        tr("Intent {intent} · Konfidenz {confidence} · {router}", { intent: t.intent, confidence: t.confidence ?? "–", router: t.router || "" }),
         t.reason ? el("div", { class: "muted" }, t.reason) : null) : null,
       e?.items.length ? el("ul", { class: "fd-items" }, e.items.map(item)) : null,
       e?.tools.length ? el("ul", { class: "fd-items" }, e.tools.map((x) => el("li", {}, el("b", {}, x.tool), ` · ${x.preview || ""}`))) : null,
       n.id === "check_explanation" && t?.guards.length ? el("ul", { class: "fd-items" }, t.guards.map((g) => el("li", {},
-        `Versuch ${g.attempt}: ${g.violations.map((v) => v.guard).join(", ")} → ${g.action === "retry" ? "neuer Versuch" : "Vorlage"}`))) : null,
+        tr("Versuch {n}: {guards} → {action}", { n: g.attempt, guards: g.violations.map((v) => v.guard).join(", "),
+          action: tr(g.action === "retry" ? "neuer Versuch" : "Vorlage") })))) : null,
     ].filter(Boolean));
   }
 
@@ -310,7 +314,7 @@ const Flow = (() => {
   function toggleBig(on) {
     const stage = $("#flowStage");
     const big = stage.classList.toggle("big", on);
-    $("#flowZoom").textContent = big ? "Verkleinern" : "Vergrößern";
+    $("#flowZoom").textContent = tr(big ? "Verkleinern" : "Vergrößern");
   }
 
   return { load, reset, event, select, toggleBig, follow: () => pin(F.turns.at(-1)) };

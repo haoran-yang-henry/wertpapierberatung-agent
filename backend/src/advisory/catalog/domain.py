@@ -86,18 +86,21 @@ class ProductCatalog:
                  if n in {normalize_text(x) for x in (p.id, p.isin, p.short_code, *p.names()) if x}]
         if len(exact) == 1:
             return self._match(ref, exact[0])
-        # Produktname/Alias kommt als ganzes Wort in der Nennung vor ("Warum nicht der Technologie-ETF C?")
-        hits: list[tuple[int, Product]] = []
+        # Produktname/Alias kommt als ganzes Wort in der Nennung vor ("Warum nicht der Technologie-ETF C?").
+        # Eine Nennung innerhalb einer längeren ("Technologie-ETF" in "Technologie-ETF C") zählt nicht extra.
+        # Nennt der Text mehrere Produkte, wird keines still gewählt: AMBIGUOUS, Kandidaten in Textreihenfolge.
+        spans: list[tuple[int, int, Product]] = []
         for p in self._by_id.values():
             for name in p.names():
-                if re.search(rf"(?<![\w-]){re.escape(normalize_text(name))}(?![\w-])", n):
-                    hits.append((len(name), p))
-        if hits:
-            best = max(h[0] for h in hits)
-            top = {p.id: p for length, p in hits if length == best}
-            if len(top) == 1:
-                return self._match(ref, next(iter(top.values())))
-            return ResolveResult(ref=ref, status="AMBIGUOUS", candidates=[p.name for p in top.values()])
+                pattern = rf"(?<![\w-]){re.escape(normalize_text(name))}(?![\w-])"
+                spans += [(m.start(), m.end(), p) for m in re.finditer(pattern, n)]
+        outer = [(start, end, p) for start, end, p in spans
+                 if not any(s <= start and end <= e and (s, e) != (start, end) for s, e, _ in spans)]
+        found = list({p.id: p for _, _, p in sorted(outer, key=lambda span: span[0])}.values())
+        if len(found) == 1:
+            return self._match(ref, found[0])
+        if found:
+            return ResolveResult(ref=ref, status="AMBIGUOUS", candidates=[p.name for p in found])
         return ResolveResult(ref=ref, status="NONE")
 
     @staticmethod

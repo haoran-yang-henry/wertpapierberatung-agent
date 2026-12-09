@@ -20,6 +20,7 @@ from advisory_agent.config import AgentSettings
 from advisory_agent.core_client import CoreError
 from advisory_agent.graph.state import AgentContext
 from advisory_agent.guards import redact
+from advisory_agent.i18n import lang_of, tr
 
 log = logging.getLogger(__name__)
 TOKEN_NODES = {"explain": "explain", "qa_agent": "qa_agent"}  # Knoten, deren Modelltext live gestreamt wird
@@ -100,7 +101,8 @@ class AgentRunner:
         # Sitzung, Berater und Trace-Name setzt tracing.turn() für alle Observations des Turns
         return {"configurable": {"thread_id": session_id}, "callbacks": callbacks}
 
-    async def message_input(self, session_id: str, text: str, attachment: dict[str, Any] | None) -> dict[str, Any]:
+    async def message_input(self, session_id: str, text: str, attachment: dict[str, Any] | None,
+                            lang: str = "de") -> dict[str, Any]:
         session = await self.ctx.core.session(session_id)
         redactions: list[str] = []
         text = redact(text, redactions)
@@ -109,7 +111,18 @@ class AgentRunner:
         return {"session_id": session_id, "client_id": session["client_id"],
                 "planned_amount_eur": session.get("planned_amount_eur"),
                 "messages": [HumanMessage(content=text or ("Gesprächsnotiz auswerten" if attachment else ""))],
-                "attachment": attachment, "input_redactions": redactions}
+                "attachment": attachment, "input_redactions": redactions, "lang": lang}
+
+    async def run_lang(self, session_id: str, payload: dict[str, Any] | Command | None) -> str:
+        """Sprache des Laufs: aus der Nachricht bzw. der Fortsetzung, beim Wiederaufnehmen aus dem Checkpoint."""
+        if isinstance(payload, dict):
+            return lang_of(payload)
+        if isinstance(payload, Command) and isinstance(payload.update, dict) and "lang" in payload.update:
+            return lang_of(payload.update)
+        try:
+            return lang_of((await self.graph.aget_state({"configurable": {"thread_id": session_id}})).values)
+        except Exception:  # noqa: BLE001 – nur für Fehlermeldungen; Deutsch genügt als Rückfall
+            return "de"
 
     async def close_rejected_run(self, session_id: str) -> bool:
         """Offene Knoten verwerfen, nachdem der Core einen Schritt fachlich abgelehnt hat (4xx).
@@ -129,6 +142,7 @@ class AgentRunner:
         """payload: neue Nachricht, ``Command(resume=…)`` nach HITL oder ``None`` = ab letztem Checkpoint fortsetzen."""
         run_id = run_id or f"run-{uuid.uuid4().hex[:8]}"
         run_kind = "resume" if isinstance(payload, Command) else "recover" if payload is None else "message"
+        lang = await self.run_lang(session_id, payload)
         handler = tracing.callback_handler()
         start = {
             "run_id": run_id, "session_id": session_id, "resume": run_kind == "resume", "recover": run_kind == "recover",
@@ -171,12 +185,16 @@ class AgentRunner:
                 problem = getattr(e, "problem", None) or {}
                 record.error = problem.get("detail") or f"{type(e).__name__}: {e}"
                 closed = rejected_by_core(e) and await self.close_rejected_run(session_id)
+                detail = problem.get("detail")
                 yield ServerSentEvent(event="error", data={
-                    "type": "https://advisory.example/problems/agent-error", "title": "Agent-Fehler",
-                    "status": getattr(e, "status", 500), "detail": problem.get("detail") or "Der Lauf wurde beendet.",
+                    "type": "https://advisory.example/problems/agent-error", "title": tr(lang, "Agent-Fehler", "Agent error"),
+                    "status": getattr(e, "status", 500), "detail": detail or tr(lang, "Der Lauf wurde beendet.",
+                                                                                 "The run was stopped."),
                     **problem, "recoverable": not closed,
-                    **({"detail": f"{problem.get('detail') or 'Abgelehnt'} – der Schritt wurde nicht ausgeführt; "
-                                  "neue Anfragen sind möglich."} if closed else {})})
+                    **({"detail": tr(lang, f"{detail or 'Abgelehnt'} – der Schritt wurde nicht ausgeführt; neue Anfragen "
+                                           "sind möglich.",
+                                     f"{detail or 'Rejected'} – the step was not executed; new requests are possible.")}
+                       if closed else {})})
             if record.interrupts and status == "COMPLETED":
                 status = "INTERRUPTED"
             turn.finish(status=status, output=record.output(), error=record.error,

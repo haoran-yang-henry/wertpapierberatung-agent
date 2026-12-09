@@ -130,7 +130,7 @@ async def test_architecture_view_reports_live_status_and_mcp_tools(core_client, 
         config = (await http.get("/agent/config")).json()
         system = (await http.get("/agent/system")).json()
         options = (await http.get("/agent/profile/options")).json()
-    assert config["api"] == system["api"] == 2
+    assert config["api"] == system["api"] == 3
     status = {item["name"]: item["status"] for layer in system["layers"] for item in layer["items"]}
     assert status["LLM Service"] == "off" and status["Vektorindex"] == "off"
     assert status["Capability Interface"] == "active" and status["Agent Orchestrator"] == "active"
@@ -141,7 +141,7 @@ async def test_architecture_view_reports_live_status_and_mcp_tools(core_client, 
     assert all(t["annotations"]["readOnlyHint"] for t in system["tools"])
     assert {t["name"] for t in system["tools"]} >= {"get_rules", "get_assessment"}
     assert all(t["source"].startswith("Core-API") for t in system["tools"])
-    assert {s["prompt"] for s in system["skills"]} >= {"router@4", "extraction@1", "qa@2"}
+    assert {s["prompt"] for s in system["skills"]} >= {"router@4", "extraction@1", "qa@3"}
     assert "Kapitalerhalt" in options["objectives"]
 
 
