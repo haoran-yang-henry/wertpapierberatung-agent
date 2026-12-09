@@ -1,5 +1,5 @@
 # Prototyp als ein Container für Cloud Run: Advisory Core, MCP-Server und Agent Service, Daten im Speicher
-# (README → Deployment). Der Agent Service liefert API und Oberfläche auf $PORT; Core und MCP-Server nur auf localhost.
+# (docs/deployment.md). Der Agent Service liefert API und Oberfläche auf $PORT; Core und MCP-Server nur auf localhost.
 #
 #   docker build -t advisory-prototype .
 #   docker run --rm -p 8080:8080 -e LLM_OFFLINE=true advisory-prototype   # → http://localhost:8080

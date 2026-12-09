@@ -1,6 +1,6 @@
 name: Pages
 
-# Oberfläche als statische Seite auf GitHub Pages; der Agent Service läuft auf Cloud Run (README → Deployment).
+# Oberfläche als statische Seite auf GitHub Pages; der Agent Service läuft auf Cloud Run (docs/deployment.md).
 # Voraussetzungen: Settings → Pages → Source „GitHub Actions“ und die Repository-Variable AGENT_API_URL
 # (URL des Cloud-Run-Dienstes). Ohne die Variable wird der Job übersprungen.
 on:
