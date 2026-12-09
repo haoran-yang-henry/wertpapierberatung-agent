@@ -1,5 +1,7 @@
 # KI-Wertpapierberatung
 
+[English version](README.en.md)
+
 Prototyp eines Berater-Cockpits für die Wertpapierberatung. Ein KI-Agent (LangGraph, Claude) unterstützt den Berater
 bei Kundenanalyse, Geeignetheitsprüfung und Empfehlung; ob ein Produkt geeignet ist, berechnet ein versioniertes
 Regelwerk.
@@ -23,7 +25,8 @@ Ein Durchgang mit Kunde 1024 (Profil v3, validiert, Anlagebetrag 50.000 €):
 3. „Warum ist Technologie-ETF C nicht geeignet?“ fragen. Die Antwort nennt Regel-IDs und Fundstellen.
 4. **Auswahl erfassen …** wählen und die Beträge bestätigen. Der Core prüft die Auswahl dann noch einmal mit den
    konkreten Beträgen und der Portfolioregel R-03P.
-5. Im Tab **Audit** die Hash-Kette prüfen. **Dokumentation** lädt die Beratungsdokumentation der Sitzung herunter.
+5. Der Tab **Audit** zeigt die Ereignisse der Sitzung und ob die Hash-Kette intakt ist. **Dokumentation** lädt die
+   Beratungsdokumentation der Sitzung herunter.
 
 Kunde 2048 zeigt den Negativfall: Sein Profil ist älter als 24 Monate (V-02). Prüfung und Empfehlung bleiben gesperrt,
 bis der Berater das Profil mit dem Kunden aktualisiert hat.
