@@ -88,3 +88,22 @@ async def test_sessions_of_client_newest_first(core, api):
     assert listed[0]["planned_amount_eur"] in ("20000", 20000, "20000.00")
     assert (await api.get("/api/v1/advisory-sessions", params={"client_id": "9999"})).status_code == 404
     assert (await api.get(f"/api/v1/advisory-sessions/{first}")).json()["id"] == first
+
+
+async def test_session_amount_changes_without_new_profile_version(core, api):
+    """Anlagebetrag gehört zur Beratung: Änderung im Profilbereich, aber ohne neue Profilversion und mit Audit."""
+    session_id = await start_session(core)
+    url = f"/api/v1/advisory-sessions/{session_id}"
+    changed = await api.patch(url, json={"planned_amount_eur": 80000})
+    assert changed.status_code == 200 and float(changed.json()["planned_amount_eur"]) == 80000
+    assert (await api.patch(url, json={"planned_amount_eur": 80000})).status_code == 200  # unverändert: kein Ereignis
+    assert float((await api.patch(url, json={"planned_amount_eur": None})).json()["planned_amount_eur"] or 0) == 0
+    for bad in ({"planned_amount_eur": 0}, {"planned_amount_eur": -5}, {}):
+        assert (await api.patch(url, json=bad)).status_code == 422, bad
+    assert (await api.patch("/api/v1/advisory-sessions/ses-unbekannt", json={"planned_amount_eur": 1})).status_code == 404
+    events = [row["body"] for row in (await api.get("/api/v1/audit/events", params={"session_id": session_id})).json()]
+    amounts = [(e["payload"]["previous_amount_eur"], e["payload"]["planned_amount_eur"]) for e in events
+               if e["event_type"] == "SESSION_AMOUNT_CHANGED"]
+    assert [tuple(float(x) if x is not None else None for x in pair) for pair in amounts] == [(50000, 80000), (80000, None)]
+    assert all(e["actor"] == "B-001" for e in events if e["event_type"] == "SESSION_AMOUNT_CHANGED")
+    assert (await api.get("/api/v1/clients/1024/profile")).json()["profile"]["version"] == 3

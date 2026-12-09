@@ -1,7 +1,7 @@
-"""Q&A-Sub-Agent: kleiner ReAct-Agent (langchain create_agent) mit nur lesenden, sitzungsgebundenen Tools.
+"""Q&A-Sub-Agent: eigener kleiner Tool-Loop über die lesenden MCP-Tools des Servers „advisory-core“.
 
-- Tools sind Closures über die aktuelle Sitzung: session_id/assessment-IDs kommen aus dem State, nie vom LLM.
-- Middleware begrenzt Modell- und Tool-Aufrufe und schwärzt IBANs.
+- Tools kommen per MCP (``tools/list``) vom Server; die Sitzung setzt der Agent in ``_meta``, nie das Modell.
+- Der Loop begrenzt Modell- und Tool-Aufrufe und schwärzt IBANs in Tool-Ergebnissen und Antwort.
 - Ausgabe-Guard: jede genannte Regel-ID/Fundstelle muss in den Tool-Ergebnissen dieses Laufs vorkommen.
 """
 
@@ -14,10 +14,8 @@ import logging
 import re
 from typing import Any
 
-from langchain.agents import create_agent
-from langchain.agents.middleware import ModelCallLimitMiddleware, PIIMiddleware, ToolCallLimitMiddleware
-from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.tools import tool
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableLambda
 
 from advisory_agent import tracing
 from advisory_agent.graph.conversation import conversation_prompt
@@ -25,10 +23,13 @@ from advisory_agent.graph.events import emit, step
 from advisory_agent.graph.state import AdvisoryState
 from advisory_agent.guards import IBAN
 from advisory_agent.llm import LLMGateway, task_prompt
+from advisory_agent.mcp_tools import McpSession, root_cause
 
 log = logging.getLogger(__name__)
 NO_BASIS = "Dazu liegt keine belastbare Information vor."
 MAX_QA_ATTEMPTS = 2  # Guard-Treffer → ein Reparaturversuch mit Feedback, danach deterministische Vorlage
+MAX_MODEL_CALLS = MAX_TOOL_CALLS = 6  # je Versuch
+_IBAN = re.compile(IBAN)
 _STATUS_DE = {"SUITABLE": "geeignet", "NOT_SUITABLE": "nicht geeignet", "REVIEW_REQUIRED": "manuell zu prüfen"}
 _LOCATOR = re.compile(r"Art\.\s*\d+[a-z]?(?:\s*Abs\.\s*\d+)?(?:\s*lit\.\s*[a-z]\b)?|§\s*\d+[a-z]?(?:\s*Abs\.\s*\d+)?|Kap\.\s*\d+(?:\.\d+)?")
 
@@ -51,8 +52,10 @@ def citation_guard(answer: str, evidence: str) -> list[str]:
 def repair_note(problems: list[str]) -> str:
     """Rückmeldung des Citation-Guards an den Sub-Agenten (zweiter Versuch im selben Turn, mit seinen Tool-Ergebnissen)."""
     return ("Prüfhinweis des Ausgabe-Guards (keine Nachricht des Beraters): " + "; ".join(problems) + ". "
-            "Belege jede Regel-ID und Fundstelle mit einem Tool-Ergebnis aus diesem Turn – hole fehlende Fundstellen "
-            "mit den Tools – oder lass die Aussage weg. Gib danach die vollständige Antwort erneut aus. "
+            "Belege jede Regel-ID und Fundstelle mit einem Tool-Ergebnis aus diesem Turn – Regel-IDs liefern get_rules, "
+            "get_assessment und get_recommendation, Fundstellen search_regulations – oder lass die Aussage weg. "
+            "Nenne nicht belegte IDs oder Fundstellen überhaupt nicht, auch nicht, um ihr Weglassen zu erklären, "
+            "und erwähne diesen Prüfhinweis nicht. Gib danach die vollständige Antwort erneut aus. "
             f"Ohne Grundlage antworte: „{NO_BASIS}“")
 
 
@@ -64,55 +67,42 @@ def assessment_for(state: AdvisoryState, product_id: str) -> dict[str, Any] | No
     return (state.get("assessments") or {}).get(product_id)
 
 
-def build_tools(state: AdvisoryState, core: Any, evidence: list[str]) -> list[Any]:
-    def record(name: str, payload: Any) -> str:
-        text = json.dumps(payload, ensure_ascii=False)
-        evidence.append(text)
-        emit("tool", {"tool": name, "preview": text[:160]})
-        return text
+def redact(text: str) -> str:
+    return _IBAN.sub("[IBAN]", text)
 
-    @tool
-    async def get_assessment(product_ref: str) -> str:
-        """Prüfergebnis eines Produkts aus dieser Sitzung: Status und jede Regel mit Ist/Soll und Fundstelle."""
-        r = await core.resolve_product(product_ref)
-        if r["status"] != "MATCH":
-            return record("get_assessment", {"error": f"Produkt „{product_ref}“ nicht eindeutig", "candidates": r["candidates"]})
-        a = assessment_for(state, r["product_id"])
-        if not a:
-            return record("get_assessment", {"error": "Für dieses Produkt liegt in dieser Sitzung keine Prüfung vor."})
-        full = await core.assessment(a["id"])
-        return record("get_assessment", {
-            "assessment_id": full["id"], "product": full["product_name"], "status": _STATUS_DE[full["status"]],
-            "profile_version": full["profile_version"], "ruleset_version": full["ruleset_version"],
-            "criteria": [{k: c[k] for k in ("rule_id", "criterion", "outcome", "detail", "reference")}
-                         for c in full["criteria"]]})
 
-    @tool
-    async def get_recommendation() -> str:
-        """Aktuelle Empfehlung dieser Sitzung: Kandidaten mit Fit-Score-Bestandteilen, Ausschlüsse, Prüffälle."""
-        rec = state.get("recommendation")
-        if not rec:
-            return record("get_recommendation", {"error": "In dieser Sitzung gibt es noch keine Empfehlung."})
-        return record("get_recommendation", rec)
+def own_context(coro: Any) -> asyncio.Task[Any]:
+    """LangChain-Run in eigenem Kontext ausführen. LangChain meldet Run-Enden aus einer eigenen Task (``@shielded``), dort
+    kann der Langfuse-Handler den OTel-Kontext nicht zurücksetzen: Der Span bliebe beim Aufrufer „aktuell“ und spätere
+    Tool- oder Guardrail-Observations hingen unter ihm statt unter ihrem Elternteil."""
+    return asyncio.create_task(coro, context=contextvars.copy_context())
 
-    @tool
-    async def get_profile_summary() -> str:
-        """Pseudonymisiertes Profil des Kunden dieser Sitzung (Version, Risikoklasse, Horizont, Präferenzen)."""
-        return record("get_profile_summary", state.get("profile") or {"error": "kein Profil geladen"})
 
-    @tool
-    async def search_regulations(query: str) -> str:
-        """Fundstellen im Regelwerk (DelVO 2017/565, MiFID II, WpHG, ESMA, interne Richtlinie) zu einer Frage."""
-        hits = await core.search_regulations(query, 3)
-        return record("search_regulations", [{k: h[k] for k in ("source", "locator", "title", "text")} for h in hits])
-
-    @tool
-    async def search_products(query: str) -> str:
-        """Auszüge aus Produktdokumenten (Factsheets) zu einer Frage."""
-        hits = await core.search_products(query, 3)
-        return record("search_products", [{k: h[k] for k in ("source", "locator", "text")} for h in hits])
-
-    return [get_assessment, get_recommendation, get_profile_summary, search_regulations, search_products]
+async def tool_loop(bound: Any, tools: McpSession, messages: list[BaseMessage],
+                    evidence: list[str]) -> tuple[str, list[BaseMessage]]:
+    """ReAct-Schleife ohne Agent-Framework: Modell → MCP-Tools → Modell, bis keine Tool-Aufrufe mehr kommen.
+    ``bound``: Modell mit gebundenen MCP-Tool-Schemas."""
+    calls, start = 0, len(messages)
+    for _ in range(MAX_MODEL_CALLS):
+        reply = await own_context(bound.ainvoke(messages))  # Tool-Spans sonst unter der letzten Generation
+        messages = [*messages, reply]
+        if not reply.tool_calls:
+            break
+        for call in reply.tool_calls:
+            if calls >= MAX_TOOL_CALLS:
+                content = json.dumps({"error": "Tool-Limit erreicht – antworte mit den vorliegenden Ergebnissen."},
+                                     ensure_ascii=False)
+            else:
+                calls += 1
+                with tracing.tool(call["name"], input=call["args"]) as obs:
+                    content, failed = await tools.call(call["name"], call["args"])
+                    content = redact(content)
+                    obs.update(output=content[:4000], **({"level": "WARNING"} if failed else {}))
+                evidence.append(content)
+                emit("tool", {"tool": call["name"], "preview": content[:160]})
+            messages.append(ToolMessage(content=content, tool_call_id=call["id"], name=call["name"]))
+    answer = next((m.text for m in reversed(messages[start:]) if isinstance(m, AIMessage) and m.text), NO_BASIS)
+    return redact(answer), messages
 
 
 def _clip(text: str, limit: int) -> str:
@@ -120,8 +110,9 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0].rstrip(",;:") + " …"
 
 
-async def template_answer(state: AdvisoryState, core: Any, question: str) -> tuple[str, list[str]]:
-    """Deterministische Antwort aus Prüfergebnissen und Regelwerk (Offline-Modus und Guard-Fallback)."""
+async def template_answer(state: AdvisoryState, core: Any, question: str, *,
+                          blocked: bool = False) -> tuple[str, list[str]]:
+    """Deterministische Antwort aus Prüfergebnissen und Regelwerk (Offline-Modus, Guard- und MCP-Fallback)."""
     lines: list[str] = []
     criteria_terms: list[str] = []
     for pid in (state.get("router") or {}).get("product_ids") or []:
@@ -138,10 +129,59 @@ async def template_answer(state: AdvisoryState, core: Any, question: str) -> tup
             lines.append(f"{full['product_name']} ist {_STATUS_DE[full['status']]}: " + "; ".join(
                 f"{c['rule_id']} {c['criterion']} – {c['detail']} ({c['reference']})" for c in open_rules) + ".")
     hits = await core.search_regulations(" ".join(criteria_terms) or question, 2)
-    if hits:
-        lines.append("Fundstellen: " + " | ".join(f"{h['source']} {h['locator']}: {_clip(h['text'], 180)}" for h in hits))
+    if blocked and not lines:
+        lines.append("Eine belegte Antwort war nicht möglich." + (" Passende Fundstellen:" if hits else ""))
+    elif hits and not lines:
+        lines.append("Fundstellen zur Frage:")
+    elif hits:
+        lines.append("Fundstellen:")
+    lines += [f"- {h['source']} {h['locator']} ({h['title']}): {_clip(h['text'], 180)}" if h.get("title")
+              else f"- {h['source']} {h['locator']}: {_clip(h['text'], 180)}" for h in hits]
     text = "\n".join(lines) if lines else NO_BASIS
     return text, [text]
+
+
+async def _answer_with_tools(state: AdvisoryState, ctx: Any, llm: LLMGateway, tools: McpSession,
+                             question: str) -> tuple[str, list[str], str]:
+    """Bis zu MAX_QA_ATTEMPTS Versuche; der Zitat-Guard prüft gegen die Tool-Ergebnisse, sonst Vorlage."""
+    evidence: list[str] = []
+    system = (task_prompt("qa") + f"\n\nSitzungskontext: Profil v{(state.get('profile') or {}).get('version')}, "
+              f"Profilstatus {state.get('profile_status')}.")
+    messages: list[BaseMessage] = [SystemMessage(system), HumanMessage(conversation_prompt(state, question))]
+    model = LLMGateway.meta("qa")["model"]
+    bound = llm.chat("qa").bind_tools(tools.schemas())  # ein Modell je Turn, auch für den Reparaturversuch
+
+    async def run_attempt(_: dict[str, Any]) -> dict[str, Any]:
+        nonlocal messages
+        answer, messages = await tool_loop(bound, tools, messages, evidence)
+        return {"answer": answer, "tool_results": len(evidence)}
+
+    # Eigener LangChain-Run je Versuch: Langfuse zeigt ihn als Agent ("agent" im Namen), Generationen und Tool-Spans
+    # hängen darunter. Eigener Name, sonst hinge im Trace "qa_agent" (Knoten) unter "qa_agent".
+    subagent = RunnableLambda(run_attempt, name="qa-subagent")
+    for attempt in range(1, MAX_QA_ATTEMPTS + 1):
+        answer = (await own_context(subagent.ainvoke({"attempt": attempt, "tools": [t.name for t in tools.tools]})))["answer"]
+        action = "retry" if attempt < MAX_QA_ATTEMPTS else "template"
+        with tracing.guardrail("check-citations",
+                               input={"attempt": attempt, "answer": answer, "tool_results": len(evidence)}) as g:
+            problems = citation_guard(answer, "\n".join(evidence))
+            blocked = bool(problems) and answer != NO_BASIS
+            then = "neuer Versuch" if action == "retry" else "Vorlage"
+            g.update(output={"passed": not blocked, "problems": problems},
+                     **(tracing.flagged(f"{len(problems)} Belegprobleme → {then}") if blocked else {}))
+        if not blocked:
+            return answer, evidence, model
+        emit("guard", {"attempt": attempt, "violations": [{"guard": "QA-CITATION", "message": p} for p in problems],
+                       "action": action})
+        try:
+            await ctx.core.agent_event("GUARD_BLOCKED", state.get("session_id"),
+                                       {"guard": "QA-CITATION", "attempt": attempt, "problems": problems})
+        except Exception:  # noqa: BLE001
+            pass
+        if action == "retry":
+            messages = [*messages, HumanMessage(repair_note(problems))]
+    answer, evidence = await template_answer(state, ctx.core, question, blocked=True)
+    return answer, evidence, "template (Guard)"
 
 
 @step("qa_agent")
@@ -154,52 +194,15 @@ async def qa_agent(state: AdvisoryState, runtime: Any) -> dict[str, Any]:
                 "__summary__": "Produktname für die Rückfrage erforderlich"}
     evidence: list[str] = []
     model = "fallback"
-    if llm.online:
-        agent = create_agent(
-            model=llm.chat("qa"),
-            tools=build_tools(state, ctx.core, evidence),
-            system_prompt=task_prompt("qa") + f"\n\nSitzungskontext: Profil v{(state.get('profile') or {}).get('version')}, "
-                                           f"Profilstatus {state.get('profile_status')}.",
-            middleware=[ToolCallLimitMiddleware(run_limit=6), ModelCallLimitMiddleware(run_limit=6, exit_behavior="end"),
-                        PIIMiddleware("iban", detector=IBAN, strategy="redact")],
-            name="qa-subagent",  # eigener Name: sonst hinge im Trace "qa_agent" (Knoten) unter "qa_agent" (Sub-Agent)
-        )
-        messages: list[Any] = [HumanMessage(conversation_prompt(state, question))]
-        for attempt in range(1, MAX_QA_ATTEMPTS + 1):
-            try:
-                # Sub-Agent in eigenem Kontext (wie LangGraph seine Knoten): LangGraph beendet dessen Runs in anderen Tasks,
-                # dort kann der Langfuse-Handler den OTel-Kontext nicht zurücksetzen. Ohne Kopie bliebe hier der letzte
-                # Middleware-Span "aktuell" und die Guardrail-Observation unten hinge unter ihm statt unter diesem Knoten.
-                out = await asyncio.create_task(agent.ainvoke({"messages": messages}), context=contextvars.copy_context())
-                answer = next((m.text for m in reversed(out["messages"]) if isinstance(m, AIMessage) and m.text), NO_BASIS)
-                model = LLMGateway.meta("qa")["model"]
-            except Exception as e:  # noqa: BLE001
-                log.warning("Q&A-Agent fehlgeschlagen: %s", e)
-                answer, evidence = await template_answer(state, ctx.core, question)
-                model = f"fallback ({type(e).__name__})"
-                break
-            action = "retry" if attempt < MAX_QA_ATTEMPTS else "template"
-            with tracing.guardrail("check-citations",
-                                   input={"attempt": attempt, "answer": answer, "tool_results": len(evidence)}) as g:
-                problems = citation_guard(answer, "\n".join(evidence))
-                blocked = bool(problems) and answer != NO_BASIS
-                then = "neuer Versuch" if action == "retry" else "Vorlage"
-                g.update(output={"passed": not blocked, "problems": problems},
-                         **(tracing.flagged(f"{len(problems)} Belegprobleme → {then}") if blocked else {}))
-            if not blocked:
-                break
-            emit("guard", {"attempt": attempt, "violations": [{"guard": "QA-CITATION", "message": p} for p in problems],
-                           "action": action})
-            try:
-                await ctx.core.agent_event("GUARD_BLOCKED", state.get("session_id"),
-                                           {"guard": "QA-CITATION", "attempt": attempt, "problems": problems})
-            except Exception:  # noqa: BLE001
-                pass
-            if action == "retry":
-                messages = [*out["messages"], HumanMessage(repair_note(problems))]
-            else:
-                answer, evidence = await template_answer(state, ctx.core, question)
-                model = "template (Guard)"
+    if llm.online and ctx.mcp is not None:
+        try:
+            async with ctx.mcp.session(state["session_id"]) as tools:
+                answer, evidence, model = await _answer_with_tools(state, ctx, llm, tools, question)
+        except Exception as e:  # noqa: BLE001 – Degradation: MCP-Server oder Modell nicht erreichbar → Vorlage
+            cause = root_cause(e)
+            log.warning("Q&A über MCP fehlgeschlagen: %s: %s", type(cause).__name__, cause)
+            answer, evidence = await template_answer(state, ctx.core, question)
+            model = f"fallback ({type(cause).__name__})"
     else:
         answer, evidence = await template_answer(state, ctx.core, question)
     try:

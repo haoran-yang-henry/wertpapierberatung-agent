@@ -30,6 +30,7 @@ from advisory_agent.llm import (
     RouterDecision,
     is_assessment_request,
     is_greeting,
+    is_recommendation_request,
     keyword_route,
     parse_paragraphs,
     parse_structured,
@@ -70,7 +71,7 @@ def _assessment_summary(a: dict[str, Any]) -> dict[str, Any]:
 
 def _rec_summary(r: dict[str, Any]) -> dict[str, Any]:
     return {"id": r["id"], "status": r["status"], "profile_version": r["profile_version"],
-            "requested_themes": r["requested_themes"],
+            "planned_amount_eur": r.get("planned_amount_eur"), "requested_themes": r["requested_themes"],
             "candidates": [{"rank": c["rank"], "product_id": c["product_id"], "product_name": c["product_name"],
                             "fit": c["fit"]} for c in r["candidates"]],
             "excluded": [{"product_id": e["product_id"], "product_name": e["product_name"],
@@ -118,23 +119,24 @@ async def ingest_message(state: AdvisoryState, runtime: R) -> dict[str, Any]:
     return update
 
 
+def same_amount(value: Any, amount: Any) -> bool:
+    return value is None and amount is None or None not in (value, amount) and float(value) == float(amount)
+
+
 def fresh_assessments(state: AdvisoryState) -> dict[str, Any]:
     """Wiederverwendbare Prüfungen: aktuelle Profilversion und derselbe Anlagebetrag wie die Sitzung (R-03)."""
     if state.get("assessed_profile_version") != (state.get("profile") or {}).get("version"):
         return {}
     amount = state.get("planned_amount_eur")
-
-    def same_amount(value: Any) -> bool:
-        return value is None and amount is None or None not in (value, amount) and float(value) == float(amount)
-
-    return {pid: a for pid, a in (state.get("assessments") or {}).items() if same_amount(a.get("amount_eur"))}
+    return {pid: a for pid, a in (state.get("assessments") or {}).items() if same_amount(a.get("amount_eur"), amount)}
 
 
-def reusable_recommendation(rec: dict[str, Any] | None, profile_version: Any, intent: str, themes: list[str]) -> bool:
-    """Offene, begründete Empfehlung zum aktuellen Profil, die die gewünschten Themen schon abdeckt.
+def reusable_recommendation(rec: dict[str, Any] | None, profile_version: Any, intent: str, themes: list[str],
+                            amount: Any) -> bool:
+    """Offene, begründete Empfehlung zu aktuellem Profil und Anlagebetrag, die die gewünschten Themen schon abdeckt.
     Eine Regel für Plan (route_intent) und Ausführung (recommend): Der angezeigte Plan ist der tatsächliche Ablauf."""
     return (bool(rec) and rec.get("profile_version") == profile_version and rec.get("status") == "PROPOSED"
-            and bool(rec.get("has_explanation"))
+            and bool(rec.get("has_explanation")) and same_amount(rec.get("planned_amount_eur"), amount)
             and (intent == "SELECT" or set(rec.get("requested_themes") or []) >= set(themes)))
 
 
@@ -144,7 +146,7 @@ def plan_for(intent: str, state: AdvisoryState, wanted: list[str], themes: list[
     current = state.get("assessed_profile_version") == profile.get("version")
     missing = [p for p in wanted if p not in fresh_assessments(state)]
     rec_fresh = current and reusable_recommendation(state.get("recommendation"), profile.get("version"), intent,
-                                                    sorted(set(themes or [])))
+                                                    sorted(set(themes or [])), state.get("planned_amount_eur"))
     assess = ["plan_assessments", *(["assess_product"] if missing else []), "collect_assessments"]
     if intent == "RECOMMEND":
         steps = ["load_context", *assess, "recommend", *([] if rec_fresh else ["explain", "check_explanation"])]
@@ -208,7 +210,7 @@ async def route_intent(state: AdvisoryState, runtime: R) -> dict[str, Any]:
         decision = RouterDecision(intent="QUESTION", confidence=1.0, themes=[], product_refs=follow_up, selections=[],
                                   reason="Rückfrage bezieht sich auf den bisherigen Gesprächsverlauf")
         meta = {"model": "rule", "prompt_version": None}
-    elif is_greeting(text) or is_assessment_request(text) or text.lower().strip(" .!?") in {"empfehlung", "eine empfehlung", "bitte eine empfehlung"}:
+    elif is_greeting(text) or is_assessment_request(text) or is_recommendation_request(text):
         decision = keyword_route(text)
         meta = {"model": "rule", "prompt_version": None}
     elif llm.online:
@@ -357,7 +359,7 @@ async def recommend(state: AdvisoryState, runtime: R) -> dict[str, Any]:
     core = runtime.context.core
     rec = state.get("recommendation")
     themes = sorted(set(state["router"].get("themes") or []))
-    if reusable_recommendation(rec, state["profile"]["version"], state["intent"], themes):
+    if reusable_recommendation(rec, state["profile"]["version"], state["intent"], themes, state.get("planned_amount_eur")):
         full = await core.recommendation(rec["id"])
         emit("result", {"type": "recommendation", "payload": _rec_summary(full)})
         emit("result", {"type": "explanation", "payload": {"recommendation_id": full["id"], **full["explanation"]}})

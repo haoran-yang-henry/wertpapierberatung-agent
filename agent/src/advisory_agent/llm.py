@@ -33,7 +33,7 @@ class TaskSpec:
 
 
 TASKS: dict[str, TaskSpec] = {
-    "router": TaskSpec("claude-haiku-5-5", "low", 2000, "router@3", "classify-intent"),
+    "router": TaskSpec("claude-haiku-5-5", "low", 2000, "router@4", "classify-intent"),
     "extraction": TaskSpec("claude-sonnet-5-5", "medium", 8000, "extraction@1", "extract-profile-fields"),
     "explanation": TaskSpec("claude-sonnet-5-5", "low", 3000, "explanation@1", "write-explanation"),
     "assessment_explanation": TaskSpec("claude-sonnet-5-5", "low", 700, "assessment-explanation@1", "explain-suitability-assessment"),
@@ -142,6 +142,18 @@ def is_greeting(text: str) -> bool:
 
 def is_assessment_request(text: str) -> bool:
     return bool(re.match(r"(?:bitte\s+)?(?:prüf(?:e|en\s+sie)?\b|geeignetheit(?:sprüfung)?\s+für\b)", text.strip(), re.IGNORECASE))
+
+
+_RECOMMEND_REQUEST = re.compile(
+    r"(?:bitte\s+)?(?:eine\s+)?empfehlung"
+    r"|(?:welche|was\s+für)\s+(?:anlage)?produkte\s+(?:passen|sind\s+geeignet|kommen\s+in\s+frage)"
+    r"(?:\s+(?:zum|für\s+den)\s+kunden)?", re.IGNORECASE)
+
+
+def is_recommendation_request(text: str) -> bool:
+    """Feste Formulierungen (u. a. der Vorschlag „Welche Produkte passen?“) sind immer RECOMMEND – ohne LLM.
+    Eine vorhandene, aktuelle Empfehlung wird dabei wiederverwendet; nach einer Profiländerung entsteht eine neue."""
+    return bool(_RECOMMEND_REQUEST.fullmatch(re.sub(r"\s+", " ", text).strip(" .!?")))
 
 
 def keyword_route(text: str) -> RouterDecision:

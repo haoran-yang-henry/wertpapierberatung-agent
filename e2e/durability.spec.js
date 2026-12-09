@@ -55,17 +55,31 @@ test("starting a new session detaches old chat and status updates", async ({ pag
   await expect(page.locator(".fitnum, .bubble.error")).toHaveCount(0);
 });
 
+// Anlagebetrag nur im Profilbereich: „Bearbeiten“ → nur der Betrag geändert → keine neue Profilversion.
+async function setAmount(page, value) {
+  await page.getByRole("button", { name: "Bearbeiten" }).click();
+  const modal = page.locator("#modal");
+  await modal.getByLabel("Anlagebetrag (€)").fill(value);
+  await modal.getByRole("button", { name: "Anlagebetrag übernehmen" }).click();
+  await expect(modal).toBeHidden();
+}
+
 test("switching customers restores only their own session, amount and audit", async ({ page, request }) => {
   await open(page, request, { slow_assess: 1.5 });
   const select = page.getByLabel("Kunde", { exact: true });
-  const amount = page.getByLabel("Anlagebetrag (€)", { exact: true });
+  const amount = page.locator("#amountValue");
   const sessionId = page.locator("#sessionId");
   const profile = page.locator("#profileCard");
   const audit = page.locator("#auditList");
 
-  await amount.fill("20000");
+  await expect(page.locator(".topbar")).not.toContainText("Anlagebetrag");
   await page.getByRole("button", { name: "Neue Sitzung" }).click();
   await expect(page.locator("#sendBtn")).toBeEnabled();
+  const version = await profile.locator(".profile-meta").textContent();
+  await setAmount(page, "20000");
+  await expect(amount).toHaveText("20.000 €");
+  await expect(profile.locator(".profile-meta")).toHaveText(version);  // Betrag gehört zur Sitzung, nicht zum Profil
+  await expect(page.locator("#sessionList .session-item.current")).toContainText("20.000 €");
   const first = await sessionId.textContent();
   await page.getByRole("button", { name: "Welche Produkte passen?", exact: true }).click();
   await expect(page.locator('#progressList li[data-state="active"]')).toContainText("Geeignetheit prüfen");
@@ -73,11 +87,12 @@ test("switching customers restores only their own session, amount and audit", as
   await select.selectOption("2048");
   await expect(profile).toContainText("Kunde 2048");
   await expect(profile).toContainText("Kapitalerhalt");
-  await expect(amount).toHaveValue("");
+  await expect(amount).toHaveText("offen");
   await expect(page.locator("#progressList li")).toHaveCount(0);
-  await amount.fill("8000");
   await page.getByRole("button", { name: "Neue Sitzung" }).click();
   await expect(page.locator("#sendBtn")).toBeEnabled();
+  await setAmount(page, "8000");
+  await expect(amount).toHaveText("8.000 €");
   const second = await sessionId.textContent();
   expect(second).not.toEqual(first);
   await page.getByRole("button", { name: "Audit", exact: true }).click();
@@ -95,12 +110,12 @@ test("switching customers restores only their own session, amount and audit", as
   await page.reload();
   await expect(select).toHaveValue("2048");
   await expect(sessionId).toHaveText(second);
-  await expect(amount).toHaveValue("8000");
+  await expect(amount).toHaveText("8.000 €");
 
   await select.selectOption("1024");
   await expect(sessionId).toHaveText(first);
   await expect(profile).toContainText("Kunde 1024");
-  await expect(amount).toHaveValue("20000");
+  await expect(amount).toHaveText("20.000 €");
   await expect(page.locator(".fitnum").first()).toHaveText("Fit 0,805");
   await expect(page.locator("#progressList")).toContainText("Empfehlung erstellen");
   // LangGraph-Pfad der wiederhergestellten Sitzung: aus dem gespeicherten Verlauf, nicht aus dem anderen Kunden

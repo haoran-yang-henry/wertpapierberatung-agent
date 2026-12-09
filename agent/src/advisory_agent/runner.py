@@ -22,7 +22,7 @@ from advisory_agent.graph.state import AgentContext
 from advisory_agent.guards import redact
 
 log = logging.getLogger(__name__)
-TOKEN_NODES = {"explain": "explain", "model": "qa_agent"}  # "model" = Modellknoten des create_agent-Subgraphen
+TOKEN_NODES = {"explain": "explain", "qa_agent": "qa_agent"}  # Knoten, deren Modelltext live gestreamt wird
 TRACE_FIELDS = {
     "plan": ("intent", "confidence", "router_model", "steps"),
     "step_started": ("step_id", "node", "label", "component"),

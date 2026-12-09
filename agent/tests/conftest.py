@@ -1,5 +1,6 @@
 """Integrationstests des Agenten: echter Advisory Core in-process (Memory-Storage) über httpx-ASGITransport,
-InMemorySaver als Checkpointer, LLM offline oder als Fake. Kein Netz, keine Kosten."""
+MCP-Server „advisory-core“ in-process über demselben Core, InMemorySaver als Checkpointer, LLM offline oder als Fake.
+Kein Netz, keine Kosten."""
 
 from __future__ import annotations
 
@@ -16,12 +17,16 @@ from advisory.main import create_app as create_core_app
 from advisory_agent.config import AgentSettings
 from advisory_agent.core_client import CoreClient
 from advisory_agent.main import make_runner
+from advisory_agent.mcp_tools import McpToolbox
 from advisory_agent.runner import AgentRunner
+from advisory_mcp.server import create_server
+
+UNREACHABLE_MCP = "http://127.0.0.1:9/mcp"  # Tests erreichen nie einen lokal laufenden Dev-Server
 
 
 def offline_settings(**kw: Any) -> AgentSettings:
-    return AgentSettings(llm_offline=True, anthropic_api_key=None, langfuse_public_key=None,
-                         langfuse_secret_key=None, **kw)
+    return AgentSettings(**{"llm_offline": True, "anthropic_api_key": None, "langfuse_public_key": None,
+                            "langfuse_secret_key": None, "mcp_url": UNREACHABLE_MCP, **kw})
 
 
 @pytest.fixture
@@ -30,10 +35,23 @@ async def core_container():
 
 
 @pytest.fixture
-async def core_client(core_container):
-    client = CoreClient("http://core", transport=httpx.ASGITransport(app=create_core_app(container=core_container)))
+def core_app(core_container):
+    return create_core_app(container=core_container)
+
+
+@pytest.fixture
+async def core_client(core_app):
+    client = CoreClient("http://core", transport=httpx.ASGITransport(app=core_app))
     yield client
     await client.close()
+
+
+@pytest.fixture
+async def mcp_toolbox(core_app):
+    """MCP-Server in-process; er liest über die REST-API desselben In-Process-Core wie ``core_client``."""
+    http = httpx.AsyncClient(transport=httpx.ASGITransport(app=core_app), base_url="http://core/api/v1")
+    yield McpToolbox(create_server(http))
+    await http.aclose()
 
 
 @pytest.fixture

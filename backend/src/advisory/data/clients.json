@@ -34,8 +34,7 @@
       "sustainability_pref": {"has_preference": false, "min_share_pct": null},
       "risk_answers": {"Q1": 0, "Q2": 2, "Q3": 1, "Q4": 1, "Q5": 2},
       "confirmed_at": "2024-05-10",
-      "source": "CRM",
-      "remarks": ["Negativtest: Profil älter als 24 Monate (V-02)"]
+      "source": "CRM"
     }
   ]
 }

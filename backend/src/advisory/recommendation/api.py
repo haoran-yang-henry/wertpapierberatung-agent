@@ -49,6 +49,13 @@ async def propose(body: ProposalIn, c: C) -> Recommendation:
                                            assessment_ids=body.assessment_ids, themes=body.themes)
 
 
+@router.get("/recommendations", response_model=list[Recommendation])
+async def session_recommendations(session_id: str, c: C) -> list[Recommendation]:
+    """Empfehlungen einer Beratungssitzung in Entstehungsreihenfolge (Lesezugriff, z. B. für den MCP-Server)."""
+    await c.sessions.get(session_id)
+    return await c.recommendations.for_session(session_id)
+
+
 @router.get("/recommendations/{recommendation_id}", response_model=Recommendation)
 async def get_recommendation(recommendation_id: str, c: C) -> Recommendation:
     return await c.recommendations.get(recommendation_id)

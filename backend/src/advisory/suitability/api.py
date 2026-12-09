@@ -42,6 +42,13 @@ async def assess(body: AssessmentIn, c: C) -> list[SuitabilityAssessment]:
                                       session_id=body.session_id, purpose=body.purpose)
 
 
+@router.get("/suitability/assessments", response_model=list[SuitabilityAssessment])
+async def session_assessments(session_id: str, c: C) -> list[SuitabilityAssessment]:
+    """Prüfungen einer Beratungssitzung in Entstehungsreihenfolge (Lesezugriff, z. B. für den MCP-Server)."""
+    await c.sessions.get(session_id)
+    return await c.suitability.for_session(session_id)
+
+
 @router.get("/suitability/assessments/{assessment_id}", response_model=SuitabilityAssessment)
 async def get_assessment(assessment_id: str, c: C) -> SuitabilityAssessment:
     return await c.suitability.get(assessment_id)

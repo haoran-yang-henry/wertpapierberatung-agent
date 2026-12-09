@@ -54,9 +54,15 @@ class SessionService:
         except NotFound:
             return None
 
-    async def update_planned_amount(self, session_id: str, amount: Decimal, actor: str) -> AdvisorySession:
-        s = (await self.get(session_id)).model_copy(update={"planned_amount_eur": amount})
+    async def update_planned_amount(self, session_id: str, amount: Decimal | None, actor: str) -> AdvisorySession:
+        """Anlagebetrag dieser Beratung (R-03). Er gehört zur Sitzung, nicht zum Profil: keine neue Profilversion.
+        ``None`` = Betrag noch offen (R-03 → Prüfung erforderlich). Unveränderter Betrag → kein Ereignis."""
+        current = await self.get(session_id)
+        if current.planned_amount_eur == amount:
+            return current
+        s = current.model_copy(update={"planned_amount_eur": amount})
         await self._store.update(SESSION, s.id, s.model_dump(mode="json"))
-        await self._bus.publish(DomainEvent("SESSION_AMOUNT_CHANGED", {"planned_amount_eur": amount},
+        await self._bus.publish(DomainEvent("SESSION_AMOUNT_CHANGED", {"planned_amount_eur": amount,
+                                                                       "previous_amount_eur": current.planned_amount_eur},
                                             session_id=s.id, actor=actor))
         return s

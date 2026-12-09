@@ -1,0 +1,35 @@
+{
+  "mcp_servers": [
+    {
+      "id": "advisory-core",
+      "name": "Advisory Core",
+      "description": "Lese-Tools der Core-API: Profil, Prüfergebnis, Empfehlung, Regelwerk, Regelwerk- und Produktsuche",
+      "status": "active"
+    },
+    {
+      "id": "dms",
+      "name": "Dokumentenmanagement",
+      "description": "Gesprächsprotokolle und Beratungsdokumente, lesend"
+    },
+    {
+      "id": "research",
+      "name": "Research und Hausmeinung",
+      "description": "Publikationen des Hauses für Rückfragen, mit Quelle und Datum"
+    },
+    {
+      "id": "marktdaten",
+      "name": "Marktdaten (extern)",
+      "description": "Kurse und Kennzahlen eines Datenanbieters, als extern gekennzeichnet und nie Grundlage der Eignungsprüfung"
+    }
+  ],
+  "plugins": [
+    {
+      "id": "beratungsdokumentation",
+      "name": "Beratungsdokumentation",
+      "version": "0.1.0",
+      "description": "Entwurf der Geeignetheitserklärung aus geprüften Fakten der Sitzung; Ablage im DMS erst nach Freigabe durch den Berater",
+      "mcp_servers": ["advisory-core", "dms"],
+      "skills": ["geeignetheitserklaerung"]
+    }
+  ]
+}

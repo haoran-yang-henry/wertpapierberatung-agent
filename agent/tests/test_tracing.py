@@ -84,10 +84,11 @@ async def test_recommendation_turn_is_one_readable_trace(core_client, exporter):
     sid = await prepare(core_client)
     finished(exporter)
     r = await runner_with(core_client, FakeGateway(decision("RECOMMEND"), [BAD, GOOD]))
-    ev = await collect(r, sid, await r.message_input(sid, "Welche Produkte passen?", None))
+    text = "Was würden Sie dem Kunden jetzt vorschlagen?"  # freie Formulierung → LLM-Router (feste Sätze: Regel)
+    ev = await collect(r, sid, await r.message_input(sid, text, None))
     tree = Tree(finished(exporter))
     root = assert_one_turn(tree, sid)
-    assert io(root, "input") == {"message": "Welche Produkte passen?"}  # Beraternachricht statt Graph-State
+    assert io(root, "input") == {"message": text}  # Beraternachricht statt Graph-State
     assert io(root, "output")["answer"] == of(ev, "result")[-1]["payload"]["text"]
     assert of(ev, "run_completed")[0]["trace_id"] == format(root.context.trace_id, "032x")
 
@@ -105,7 +106,7 @@ async def test_recommendation_turn_is_one_readable_trace(core_client, exporter):
     assert io(second, "output")["passed"] is True and second.attributes.get(LEVEL) != "WARNING"
 
 
-async def test_qa_turn_nests_subagent_tools_and_citation_guard(core_client, exporter):
+async def test_qa_turn_nests_subagent_tools_and_citation_guard(core_client, mcp_toolbox, exporter):
     sid = await prepare(core_client)
     checkpointer = InMemorySaver()
     base = make_runner(offline_settings(), core_client, checkpointer)
@@ -115,17 +116,19 @@ async def test_qa_turn_nests_subagent_tools_and_citation_guard(core_client, expo
                                              "id": "call-1", "type": "tool_call"}]),
           AIMessage(content="Technologie-ETF C ist nicht geeignet: R-01 (D > C) und R-07 (10 % < 30 %), "
                             "siehe DelVO 2017/565 Art. 54 Abs. 2 lit. a.")]
-    r = await runner_with(core_client, FakeGateway(decision("QUESTION", refs=["Technologie-ETF C"]), qa=qa), checkpointer)
+    r = await runner_with(core_client, FakeGateway(decision("QUESTION", refs=["Technologie-ETF C"]), qa=qa), checkpointer,
+                          mcp_toolbox)
     await collect(r, sid, await r.message_input(sid, "Warum nicht der Technologie-ETF C?", None))
     tree = Tree(finished(exporter))
     assert_one_turn(tree, sid)
     [node] = tree.named("qa_agent")
     [sub] = tree.named("qa-subagent")
     assert sub.attributes[TYPE] == "agent" and tree.parent(sub) is node
-    [tool] = tree.named("get_assessment")
-    assert tool.attributes[TYPE] == "tool"
+    [tool] = tree.named("get_assessment")  # MCP tools/call
+    assert tool.attributes[TYPE] == "tool" and tree.parent(tool) is sub
+    assert "R-07" in json.dumps(io(tool, "output")) and io(tool, "input") == {"product_ref": "Technologie-ETF C"}
     answers = tree.named("answer-question")
-    assert len(answers) == 2 and all(s.attributes[TYPE] == "generation" for s in answers)
+    assert len(answers) == 2 and all(s.attributes[TYPE] == "generation" and tree.parent(s) is sub for s in answers)
     [guard] = tree.named("check-citations")
     assert guard.attributes[TYPE] == "guardrail" and tree.parent(guard) is node
     assert io(guard, "output") == {"passed": True, "problems": []}
@@ -166,7 +169,7 @@ def _span(name: str, scope: str, attributes: dict[str, Any] | None = None) -> Re
 def test_export_filter_drops_duplicates_and_framework_internals(exporter):
     sdk = _span("anthropic.messages.create", tracing.ANTHROPIC_SDK_SCOPE, {"gen_ai.request.model": "claude-sonnet-5-5"})
     assert not tracing.export_span(sdk)  # Dublette der LangChain-Generation, ohne Ein-/Ausgabe
-    for name in ("after_route", "fan_out", "PIIMiddleware[iban].before_model", "ModelCallLimitMiddleware.after_model"):
+    for name in ("after_route", "fan_out"):
         assert not tracing.export_span(_span(name, tracing.LANGFUSE_SCOPE)), name
     assert not tracing.export_span(_span("GET /health", "opentelemetry.instrumentation.fastapi"))
     for name in ("route_intent", "classify-intent", "check-citations", "qa-subagent"):

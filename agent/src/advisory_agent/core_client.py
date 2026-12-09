@@ -77,6 +77,9 @@ class CoreClient:
     async def session(self, session_id: str) -> dict[str, Any]:
         return await self._call("GET", f"/advisory-sessions/{session_id}")
 
+    async def set_planned_amount(self, session_id: str, amount: float | None) -> dict[str, Any]:
+        return await self._call("PATCH", f"/advisory-sessions/{session_id}", json={"planned_amount_eur": amount})
+
     async def sessions_for_client(self, client_id: str) -> list[dict[str, Any]]:
         return await self._call("GET", "/advisory-sessions", params={"client_id": client_id})
 

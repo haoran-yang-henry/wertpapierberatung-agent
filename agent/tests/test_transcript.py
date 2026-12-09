@@ -123,23 +123,59 @@ async def test_pg_transcript_survives_restart():
         await pool.close()
 
 
-async def test_architecture_view_reports_live_status_and_mcp_tools(core_client):
-    """Folie 7 im Cockpit: Status aus Konfiguration und Core, Lese-Tools im MCP-Format (tools/list)."""
-    app = create_app(offline_settings(), core=core_client, checkpointer=InMemorySaver())
+async def test_architecture_view_reports_live_status_and_mcp_tools(core_client, mcp_toolbox):
+    """Folie 7 im Cockpit: Status aus Konfiguration und Core, Lese-Tools live vom MCP-Server (tools/list)."""
+    app = create_app(offline_settings(), core=core_client, checkpointer=InMemorySaver(), mcp=mcp_toolbox)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as http:
         config = (await http.get("/agent/config")).json()
         system = (await http.get("/agent/system")).json()
         options = (await http.get("/agent/profile/options")).json()
     assert config["api"] == system["api"] == 2
     status = {item["name"]: item["status"] for layer in system["layers"] for item in layer["items"]}
-    assert status["LLM Service"] == "off" and status["MCP"] == "prepared" and status["Vektorindex"] == "off"
+    assert status["LLM Service"] == "off" and status["Vektorindex"] == "off"
+    assert status["Capability Interface"] == "active" and status["Agent Orchestrator"] == "active"
     assert status["Zielmarktdaten (EMT)"] == "demo" and status["Audit Trail"] == "active" and status["IAM"] == "planned"
     tool = next(t for t in system["tools"] if t["name"] == "search_regulations")
     assert tool["inputSchema"] == {"type": "object", "properties": {"query": {"title": "Query", "type": "string"}},
-                                   "required": ["query"]}
+                                   "required": ["query"], "title": "search_regulationsArguments"}  # wie vom Server
     assert all(t["annotations"]["readOnlyHint"] for t in system["tools"])
-    assert {s["prompt"] for s in system["skills"]} >= {"router@3", "extraction@1", "qa@2"}
+    assert {t["name"] for t in system["tools"]} >= {"get_rules", "get_assessment"}
+    assert all(t["source"].startswith("Core-API") for t in system["tools"])
+    assert {s["prompt"] for s in system["skills"]} >= {"router@4", "extraction@1", "qa@2"}
     assert "Kapitalerhalt" in options["objectives"]
+
+
+async def test_architecture_view_shows_unreachable_mcp_server(core_client):
+    app = create_app(offline_settings(), core=core_client, checkpointer=InMemorySaver())  # MCP-URL ohne Server
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as http:
+        system = (await http.get("/agent/system")).json()
+    capability = next(item for layer in system["layers"] for item in layer["items"] if item["name"] == "Capability Interface")
+    assert capability["status"] == "off" and "nicht erreichbar" in capability["detail"] and system["tools"] == []
+
+
+async def test_plus_menu_lists_mcp_servers_skills_and_plugins(core_client, mcp_toolbox):
+    """„+“-Menü: MCP-Server live (tools/list), Skills mit Prompt-Version, vorbereitete Erweiterungen nur nach Freigabe."""
+    app = create_app(offline_settings(), core=core_client, checkpointer=InMemorySaver(), mcp=mcp_toolbox)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as http:
+        ext = (await http.get("/agent/extensions")).json()
+    servers = {s["id"]: s for s in ext["mcp_servers"]}
+    assert servers["advisory-core"]["status"] == "active" and "get_rules" in servers["advisory-core"]["tools"]
+    assert {s["status"] for sid, s in servers.items() if sid != "advisory-core"} == {"planned"}
+    assert all(s["access"] == "read" for s in ext["mcp_servers"])  # Schreiben nie über MCP
+    skills = {s["id"]: s for s in ext["skills"]}
+    assert skills["router@4"]["source"] == "eingebaut" and skills["router@4"]["status"] == "off"  # offline: Vorlagen
+    assert skills["geeignetheitserklaerung"]["status"] == "prepared"  # SKILL.md erkannt, nicht ausgeführt
+    [plugin] = ext["plugins"]
+    assert plugin["status"] == "planned" and set(plugin["mcp_servers"]) <= set(servers)
+    assert set(plugin["skills"]) <= set(skills) and "Freigabe" in ext["governance"]
+
+
+async def test_plus_menu_survives_unreachable_mcp_server(core_client):
+    app = create_app(offline_settings(), core=core_client, checkpointer=InMemorySaver())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as http:
+        ext = (await http.get("/agent/extensions")).json()
+    core_server = next(s for s in ext["mcp_servers"] if s["id"] == "advisory-core")
+    assert core_server["status"] == "off" and core_server["tools"] == [] and ext["skills"]
 
 
 def test_offline_router_splits_product_mentions_in_questions():

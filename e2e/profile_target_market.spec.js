@@ -38,18 +38,20 @@ test("outdated profile is shown up front; target-market fields are edited from f
   await expect(r05.locator("td").nth(4)).toContainText("Zielmarktdaten des Emittenten fehlen");
 });
 
-test("architecture tab shows slide-7 layers with live status and MCP-ready tools", async ({ page }) => {
+test("architecture tab shows slide-7 layers with live status and the MCP server's tools", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "Architektur", exact: true }).click();
   const box = page.locator("#systemBox");
   await expect(box.locator(".sys-layer header b")).toHaveText(["Application Layer", "AI Layer", "Backend Layer",
     "Data & Integration Layer", "Security & Governance"]);
   await expect(box.locator(".sys-layer li", { hasText: "LLM Service" }).locator(".sys-pill")).toHaveText("aus");
-  await expect(box.locator(".sys-layer li", { hasText: "MCP" }).locator(".sys-pill")).toHaveText("vorbereitet");
+  const capability = box.locator(".sys-layer li", { hasText: "Capability Interface" });
+  await expect(capability.locator(".sys-pill")).toHaveText("aktiv");  // MCP-Server advisory-core antwortet live
+  await expect(capability).toContainText("6 Lese-Tools");
   await expect(box.locator(".sys-layer li", { hasText: "Zielmarktdaten (EMT)" }).locator(".sys-pill")).toHaveText("Demo-Daten");
-  await expect(box.locator(".sys-tools code")).toHaveText(["get_assessment", "get_recommendation", "get_profile_summary",
-    "search_regulations", "search_products"]);
-  await expect(box.locator(".sys-skills code")).toContainText(["router@3", "extraction@1"]);
+  await expect(box.locator(".sys-tools code")).toHaveText(["get_profile_summary", "get_assessment", "get_recommendation",
+    "get_rules", "search_regulations", "search_products"]);
+  await expect(box.locator(".sys-skills code")).toContainText(["router@4", "extraction@1"]);
 });
 
 test("an older agent service is announced instead of an empty LangGraph view", async ({ page }) => {
