@@ -50,7 +50,8 @@ class CoreClient:
     async def close(self) -> None:
         await self._http.aclose()
 
-    async def _call(self, method: str, path: str, *, idempotent: KeyMode | None = None, **kw: Any) -> Any:
+    async def _call(self, method: str, path: str, *, idempotent: KeyMode | None = None, raw: bool = False,
+                    **kw: Any) -> Any:
         scope = WRITE_SCOPE.get()
         if idempotent and scope is not None:
             key = scope.key(kw.get("json") if idempotent == "content" else None)
@@ -67,7 +68,7 @@ class CoreClient:
             except ValueError:
                 problem = {"detail": r.text}
             raise CoreError(r.status_code, problem)
-        return r.json()
+        return r if raw else r.json()
 
     # Sitzung / F01
     async def start_session(self, client_id: str, advisor_id: str, planned_amount_eur: float | None) -> dict[str, Any]:
@@ -76,6 +77,10 @@ class CoreClient:
 
     async def session(self, session_id: str) -> dict[str, Any]:
         return await self._call("GET", f"/advisory-sessions/{session_id}")
+
+    async def documentation(self, session_id: str) -> httpx.Response:
+        """Beratungsdokumentation der Sitzung (HTML-Datei des Documentation Service, mit Content-Disposition)."""
+        return await self._call("GET", f"/advisory-sessions/{session_id}/documentation", raw=True)
 
     async def set_planned_amount(self, session_id: str, amount: float | None) -> dict[str, Any]:
         return await self._call("PATCH", f"/advisory-sessions/{session_id}", json={"planned_amount_eur": amount})

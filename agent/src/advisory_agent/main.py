@@ -14,7 +14,8 @@ from typing import Annotated, Any
 
 import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.memory import InMemorySaver
@@ -22,6 +23,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from advisory_agent import tracing
+from advisory_agent.access import AccessCodeMiddleware
 from advisory_agent.config import AgentSettings, load_settings
 from advisory_agent.core_client import CoreClient, CoreError
 from advisory_agent.graph.build import build_graph, routing_functions
@@ -217,6 +219,13 @@ def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None
                   description="LangGraph-Orchestrierung, SSE und Berater-UI. Fachlogik liegt im Advisory Core.")
     app.state.runner = make_runner(settings, core, checkpointer, mcp) if (core and checkpointer) else None
     app.state.runs = RunManager(app.state.runner.run, MemorySessionLock()) if app.state.runner else None
+    # Öffentliches Deployment: Zugangscode für /agent/*; CORS als äußerste Schicht, damit auch die 401-Antwort für die
+    # Oberfläche auf GitHub Pages lesbar ist. Content-Disposition freigeben: Dateiname der Beratungsdokumentation.
+    if settings.access_required:
+        app.add_middleware(AccessCodeMiddleware, code=settings.access_code.get_secret_value())  # type: ignore[union-attr]
+    if settings.cors_origins:
+        app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["*"],
+                           allow_headers=["*"], expose_headers=["Content-Disposition"], max_age=600)
 
     @app.exception_handler(CoreError)
     async def core_error(request: Request, exc: CoreError) -> JSONResponse:
@@ -233,7 +242,8 @@ def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None
 
     @app.get("/agent/config")
     async def config(r: Runner) -> dict[str, Any]:
-        return {"api": API_VERSION, "llm_online": r.ctx.llm.online, "langfuse_enabled": settings.langfuse_enabled,
+        return {"api": API_VERSION, "access": "code" if settings.access_required else "open",
+                "llm_online": r.ctx.llm.online, "langfuse_enabled": settings.langfuse_enabled,
                 "langfuse_url": settings.langfuse_base_url if settings.langfuse_enabled else None,
                 "checkpointer": type(r.graph.checkpointer).__name__, "core_url": settings.core_url,
                 "advisor_id": settings.advisor_id,
@@ -376,6 +386,15 @@ def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None
                     return record
         raise HTTPException(404, "Datensatz wurde in dieser Sitzung nicht gefunden")
 
+    @app.get("/agent/sessions/{session_id}/documentation")
+    async def documentation(session_id: str, r: Runner) -> Response:
+        """Beratungsdokumentation zum Herunterladen: HTML aus dem Documentation Service des Core (deutsch,
+        druckfertig). Der Agent reicht sie unverändert durch."""
+        doc = await r.ctx.core.documentation(session_id)
+        disposition = doc.headers.get("content-disposition") or 'attachment; filename="Beratungsdokumentation.html"'
+        return Response(doc.content, media_type="text/html; charset=utf-8",
+                        headers={"Content-Disposition": disposition, "Cache-Control": "no-store"})
+
     @app.get("/agent/audit")
     async def audit(r: Runner, session_id: str) -> dict[str, Any]:
         await r.ctx.core.session(session_id)
@@ -388,6 +407,11 @@ def create_app(settings: AgentSettings | None = None, *, core: CoreClient | None
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/agent/access")
+    async def access() -> dict[str, bool]:
+        """Prüft den Zugangscode (AccessCodeMiddleware); ohne konfigurierten Code immer erfolgreich."""
+        return {"ok": True}
 
     @app.get("/")
     async def index() -> FileResponse:

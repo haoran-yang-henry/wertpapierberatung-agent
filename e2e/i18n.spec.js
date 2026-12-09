@@ -52,6 +52,8 @@ test("advisor switches to English, checks a product and returns to German", asyn
   await expect(card).toContainText("Assessment confirmed · B-001");
   await expect(page.locator(".bubble.agent").last()).toContainText("The assessment was confirmed and recorded in the audit trail.");
   await expect(checklist.locator('[data-stage="confirmation"]')).toHaveAttribute("data-state", "done");
+  await expect(page.getByRole("link", { name: "Documentation" })).toHaveAttribute("title",
+    "Download the advisory documentation of this session (HTML, in German, print-ready)");
 
   // Empfehlung: Begründung bleibt deutsch (Dokument), Rahmen und Legende englisch
   await page.getByRole("button", { name: "Which products fit?" }).click();

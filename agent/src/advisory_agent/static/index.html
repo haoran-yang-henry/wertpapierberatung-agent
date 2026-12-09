@@ -4,7 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>KI-Wertpapierberatung · Prototyp</title>
-  <link rel="stylesheet" href="/static/styles.css">
+  <!-- Relative Pfade: dieselbe Seite läuft am Agent Service (/) und auf GitHub Pages (/<repo>/) -->
+  <link rel="icon" href="static/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="static/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="static/apple-touch-icon.png">
+  <meta name="theme-color" content="#0f2742">
+  <link rel="stylesheet" href="static/styles.css">
 </head>
 <body>
 <header class="topbar">
@@ -30,7 +35,9 @@
     <div class="panel-head"><h2 data-i18n>Kundenkontext</h2><span id="sessionId" hidden></span></div>
     <div id="profileCard" class="card profile"><div class="muted" data-i18n>Keine Sitzung</div></div>
     <section class="card" aria-labelledby="checklistHeading">
-      <div class="card-head"><h3 id="checklistHeading" data-i18n>Beratungsstatus</h3></div>
+      <div class="card-head"><h3 id="checklistHeading" data-i18n>Beratungsstatus</h3>
+        <a id="docExport" class="btn small" hidden download data-i18n data-i18n-attr="title"
+           title="Beratungsdokumentation dieser Sitzung herunterladen (HTML, deutsch, druckfertig)">Dokumentation</a></div>
       <ul id="checklist" class="checklist" aria-live="polite"><li class="muted" data-i18n>Keine Sitzung</li></ul>
     </section>
     <section class="card sessions" aria-labelledby="sessionsHeading">
@@ -117,8 +124,9 @@
 </main>
 
 <div id="modal" class="modal hidden"><div class="modal-card" id="modalCard"></div></div>
-<script src="/static/i18n.js"></script>
-<script src="/static/flow.js"></script>
-<script src="/static/app.js"></script>
+<script src="static/config.js"></script>
+<script src="static/i18n.js"></script>
+<script src="static/flow.js"></script>
+<script src="static/app.js"></script>
 </body>
 </html>

@@ -26,7 +26,8 @@ UNREACHABLE_MCP = "http://127.0.0.1:9/mcp"  # Tests erreichen nie einen lokal la
 
 def offline_settings(**kw: Any) -> AgentSettings:
     return AgentSettings(**{"llm_offline": True, "anthropic_api_key": None, "langfuse_public_key": None,
-                            "langfuse_secret_key": None, "mcp_url": UNREACHABLE_MCP, **kw})
+                            "langfuse_secret_key": None, "mcp_url": UNREACHABLE_MCP,
+                            "access_code": None, "cors_origins": [], **kw})  # unabhängig von einer lokalen .env
 
 
 @pytest.fixture

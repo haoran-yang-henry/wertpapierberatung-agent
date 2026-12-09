@@ -55,12 +55,54 @@ const PROGRESS_PRIORITY = { done: 0, active: 1, wait: 2, failed: 3 };
 
 // Accept-Language: Der Agent antwortet in der Sprache der Oberfläche (Antworten, Schritte, Ablehnungen).
 const HEADERS = { "content-type": "application/json", "accept-language": LANG };
+// Agent Service: gleicher Ursprung (lokal, Cloud Run) oder die URL aus config.js (Oberfläche auf GitHub Pages)
+const API_BASE = String(window.ADVISORY_CONFIG?.apiBase || "").replace(/\/+$/, "");
+const ACCESS_KEY = "advisory.accessCode";
+
+// Jeder Aufruf des Agent Service läuft hierüber: Basis-URL und – im öffentlichen Deployment – der Zugangscode als
+// Header. 401 heißt: Code fehlt, ist falsch oder wurde geändert → Eingabedialog.
+async function apiFetch(path, init = {}) {
+  const code = localStorage.getItem(ACCESS_KEY);
+  const r = await fetch(API_BASE + path, { ...init, headers: code ? { ...init.headers, "x-access-code": code } : init.headers });
+  if (r.status === 401) askAccessCode(Boolean(code));
+  return r;
+}
 
 async function api(path, opts = {}) {
-  const r = await fetch(path, { headers: HEADERS, ...opts });
+  const r = await apiFetch(path, { ...opts, headers: { ...HEADERS, ...opts.headers } });
   const body = r.headers.get("content-type")?.includes("json") ? await r.json() : await r.text();
   if (!r.ok) throw Object.assign(new Error(errorDetail(body, r.statusText)), { status: r.status, body });
   return body;
+}
+
+// Öffentliches Deployment: Zugangscode einmal eingeben; er bleibt in diesem Browser (localStorage). Der Dialog lässt
+// sich nicht schließen; nach der Prüfung über /agent/access lädt die Seite neu.
+let accessAsked = false;
+function askAccessCode(rejected) {
+  if (accessAsked) return;
+  accessAsked = true;
+  localStorage.removeItem(ACCESS_KEY);
+  const input = el("input", { type: "password", name: "access-code", autocomplete: "current-password", required: true,
+    "aria-label": t("Zugangscode") });
+  const error = el("p", { class: "access-error", role: "alert" }, rejected ? t("Der Zugangscode ist nicht mehr gültig.") : "");
+  const submit = el("button", { type: "submit", class: "btn primary" }, t("Weiter"));
+  const form = el("form", { class: "access-form" },
+    el("p", {}, t("Dieser Prototyp ist geschützt. Bitte den Zugangscode eingeben.")), input, error,
+    el("div", { class: "foot" }, submit));
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    submit.disabled = true;
+    const code = input.value.trim();
+    const r = await fetch(`${API_BASE}/agent/access`, { headers: { "x-access-code": code, "accept-language": LANG } }).catch(() => null);
+    if (r?.ok) { localStorage.setItem(ACCESS_KEY, code); location.reload(); return; }
+    error.textContent = r?.status === 401 ? t("Der Zugangscode ist falsch.") : t("Agent-Dienst nicht erreichbar.");
+    submit.disabled = false;
+    input.select();
+  });
+  $("#modal").dataset.locked = "true";
+  $("#modalCard").replaceChildren(el("h3", {}, t("Zugangscode")), form);
+  $("#modal").classList.remove("hidden");
+  input.focus();
 }
 
 function errorDetail(body, fallback) {
@@ -106,7 +148,7 @@ async function reattach(track) {
   for (let attempt = 1; !track.signal.aborted && !track.completed && attempt <= 5; attempt++) {
     $("#runState").textContent = t("Verbindung unterbrochen – hänge mich wieder an ({n}/5) …", { n: attempt });
     await sleep(300 * attempt);
-    const r = await fetch(`/agent/sessions/${track.sessionId}/runs/${track.runId}/events?after=${track.lastId}`,
+    const r = await apiFetch(`/agent/sessions/${track.sessionId}/runs/${track.runId}/events?after=${track.lastId}`,
       { headers: { accept: "text/event-stream", "accept-language": LANG }, signal: track.signal }).catch(() => null);
     if (r?.status === 404) return;  // anderer Prozess oder Neustart: Sitzungsstand laden, ggf. fortsetzen
     if (r?.ok) await readSse(r, track).catch(() => {});
@@ -136,7 +178,7 @@ async function stream(path, body) {
   const track = { runId: null, lastId: 0, completed: false, sessionId, signal: controller.signal };
   try {
     try {
-      const r = await fetch(path, { method: "POST", headers: { ...HEADERS, accept: "text/event-stream" }, body: JSON.stringify(body), signal: track.signal });
+      const r = await apiFetch(path, { method: "POST", headers: { ...HEADERS, accept: "text/event-stream" }, body: JSON.stringify(body), signal: track.signal });
       if (!r.ok) throw Object.assign(new Error(problemText(r.status, await r.text())), { rejected: true });
       await readSse(r, track);
     } catch (e) {
@@ -179,7 +221,7 @@ async function followActiveRun(run) {
   S.streamController = controller;
   const track = { runId: run.run_id, lastId: 0, completed: false, sessionId, signal: controller.signal, echo: true };
   try {
-    const r = await fetch(`/agent/sessions/${track.sessionId}/runs/${run.run_id}/events?after=0`,
+    const r = await apiFetch(`/agent/sessions/${track.sessionId}/runs/${run.run_id}/events?after=0`,
       { headers: { accept: "text/event-stream", "accept-language": LANG }, signal: track.signal });
     if (r.ok) await readSse(r, track);
     if (!track.completed) await reattach(track);
@@ -733,7 +775,10 @@ function fillInput(text) {
 
 // ------------------------------------------------------------------ HITL
 
-function closeModal() { $("#modal").classList.add("hidden"); $("#modalCard").replaceChildren(); }
+function closeModal() {
+  if ($("#modal").dataset.locked) return;  // Zugangsdialog: bleibt bis zum Neuladen
+  $("#modal").classList.add("hidden"); $("#modalCard").replaceChildren();
+}
 
 function setPending(interrupt) {
   S.pending = interrupt;
@@ -1136,6 +1181,26 @@ function updateControls() {
   if ($(".assessment-review-button")) $(".assessment-review-button").disabled = S.running || S.pending?.kind !== "confirm_assessment";
   if ($("#editProfileBtn")) $("#editProfileBtn").disabled = blocked;
   $("#pendingBtn").disabled = S.running;
+  // Beratungsdokumentation: Download aus dem Documentation Service des Core (über den Agenten)
+  const docExport = $("#docExport");
+  docExport.hidden = !S.session;
+  if (S.session) docExport.href = API_BASE + documentationPath(S.session.id);
+}
+
+const documentationPath = (sessionId) => `/agent/sessions/${encodeURIComponent(sessionId)}/documentation`;
+
+// Über fetch statt direkt über den Link: so gehen Zugangscode und eine andere Herkunft (GitHub Pages) mit. Den
+// Dateinamen setzt der Core (Content-Disposition, vom Agenten per CORS freigegeben).
+async function downloadDocumentation() {
+  const r = await apiFetch(documentationPath(S.session.id), { headers: { "accept-language": LANG } });
+  if (!r.ok) throw new Error(problemText(r.status, await r.text()));
+  const name = /filename="([^"]+)"/.exec(r.headers.get("content-disposition") || "")?.[1] || "Beratungsdokumentation.html";
+  const url = URL.createObjectURL(await r.blob());
+  const link = el("a", { href: url, download: name, hidden: true });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 const sessionKey = (clientId) => `advisory.session.${clientId}`;
@@ -1377,7 +1442,7 @@ function send(text) {
 
 // F01: Gesprächsnotiz als Anhang (PPT S. 6, Büroklammer im Eingabefeld) → Extraktion → Bestätigung je Änderung
 const MAX_NOTE = 20000;
-const SAMPLE_NOTES = { 1024: "/static/demo/kunde-1024-2026-12-08.md" };
+const SAMPLE_NOTES = { 1024: "static/demo/kunde-1024-2026-12-08.md" };  // statische Datei neben der Oberfläche
 
 function sendNote(text) {
   if (!canSend()) return false;
@@ -1490,6 +1555,7 @@ function clarify(option) {
 
 async function init() {
   const config = await api("/agent/config").catch(() => null);
+  if (config?.access === "code" && !localStorage.getItem(ACCESS_KEY)) return askAccessCode(false);
   if (config && config.api !== API_VERSION) {
     showBanner(t("Der laufende Agent-Dienst ist älter als diese Oberfläche (API {api}, erwartet {expected}). "
       + "Bitte den Dienst neu starten (make dev) und die Seite neu laden.", { api: config.api ?? 1, expected: API_VERSION }));
@@ -1543,7 +1609,12 @@ async function init() {
   });
   $("#auditRefresh").addEventListener("click", () => refreshAudit().catch(console.warn));
   $("#systemRefresh").addEventListener("click", renderSystem);
+  $("#docExport").addEventListener("click", (e) => {
+    e.preventDefault();
+    downloadDocumentation().catch((error) => addBubble("error", t("Dokumentation nicht verfügbar: {error}", { error: error.message })));
+  });
   await openCustomer();
 }
 
-init().catch((e) => addBubble("error", t("Start fehlgeschlagen: {error}", { error: e.message })));
+// 401: Der Zugangsdialog ist schon offen (apiFetch) – keine zusätzliche Fehlermeldung
+init().catch((e) => { if (e.status !== 401) addBubble("error", t("Start fehlgeschlagen: {error}", { error: e.message })); });

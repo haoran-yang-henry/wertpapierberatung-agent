@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 
 test.beforeAll(async ({ request }) => {
@@ -55,6 +56,13 @@ test("advisor checks a product against a manually edited customer profile", asyn
   await expect(card).toContainText("Prüfung bestätigt · B-001");
   await expect(checklist.locator('[data-stage="confirmation"]')).toHaveAttribute("data-state", "done");
   await expect(card).toContainText("nicht geeignet");
+  // Ein Klick: Beratungsdokumentation der Sitzung als HTML (Documentation Service des Core)
+  const [download] = await Promise.all([page.waitForEvent("download"),
+    page.getByRole("link", { name: "Dokumentation" }).click()]);
+  expect(download.suggestedFilename()).toMatch(/^Beratungsdokumentation_Kunde-1024_\d{4}-\d{2}-\d{2}_ses-\w+\.html$/);
+  const documentation = await readFile(await download.path(), "utf8");
+  for (const text of ["Aktien-ETF · Einzelprüfung · nicht geeignet", "5 Jahre", "Prüfergebnis bestätigt am",
+    "SUITABILITY_REVIEWED", "Hash-Kette intakt"]) expect(documentation).toContain(text);
   await page.getByRole("button", { name: "Audit", exact: true }).click();
   const review = page.locator("#auditList li").filter({ hasText: "SUITABILITY_REVIEWED" });
   await review.getByText("Payload", { exact: true }).click();

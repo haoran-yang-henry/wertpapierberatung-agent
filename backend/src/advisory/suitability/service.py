@@ -53,6 +53,10 @@ class SuitabilityService:
     async def for_session(self, session_id: str) -> list[SuitabilityAssessment]:
         return [SuitabilityAssessment.model_validate(d) for d in await self._store.find(ASSESSMENT, session_id=session_id)]
 
+    async def reviews_for_session(self, session_id: str) -> list[AssessmentReview]:
+        """Freigaben des Beraters in dieser Sitzung (nur lesend; ``review`` legt eine Freigabe an)."""
+        return [AssessmentReview.model_validate(d) for d in await self._store.find(ASSESSMENT_REVIEW, session_id=session_id)]
+
     async def review(self, assessment_id: str, *, session_id: str, client_id: str, advisor_id: str) -> AssessmentReview:
         result = await self.get(assessment_id)
         if result.session_id != session_id or result.client_id != client_id:

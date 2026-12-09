@@ -23,6 +23,14 @@ class AgentSettings(BaseSettings):
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None
     langfuse_base_url: str = "https://cloud.langfuse.com"
+    # Öffentliches Deployment (Cloud Run, Oberfläche auf GitHub Pages): erlaubte Ursprünge der Oberfläche als JSON-Liste,
+    # z. B. CORS_ORIGINS='["https://<owner>.github.io"]', und ein Zugangscode für /agent/* (leer = offen, lokal)
+    cors_origins: list[str] = []
+    access_code: SecretStr | None = None
+
+    @property
+    def access_required(self) -> bool:
+        return bool(self.access_code and self.access_code.get_secret_value())
 
     @property
     def llm_online(self) -> bool:

@@ -49,5 +49,6 @@ forbidden_modules = ["advisory", "advisory_agent", "langgraph", "langchain", "la
 [[tool.importlinter.contracts]]
 name = "Domänenschicht ist framework- und infrastrukturfrei"
 type = "forbidden"
-source_modules = ["advisory.profiling.domain", "advisory.suitability.domain", "advisory.recommendation.domain", "advisory.catalog.domain"]
+source_modules = ["advisory.profiling.domain", "advisory.suitability.domain", "advisory.recommendation.domain", "advisory.catalog.domain",
+                  "advisory.documentation.domain"]
 forbidden_modules = ["fastapi", "psycopg", "psycopg_pool", "advisory.infrastructure"]

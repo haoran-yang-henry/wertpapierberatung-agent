@@ -97,3 +97,20 @@ async def test_amount_changes_in_profile_area_and_invalidates_results(core_clien
         assert new_rec["id"] != rec["id"] and float(new_rec["planned_amount_eur"]) == 20000
         done = [d for e, d in again if e == "step_completed" and d["node"] == "recommend"]
         assert done and "wiederverwendet" not in done[0].get("summary", "")
+
+
+async def test_documentation_download_passes_the_core_document_through(core_client):
+    """Beratungsdokumentation: Der Agent reicht die HTML-Datei des Core unverändert durch – auch in der englischen
+    Oberfläche deutsch (formales Dokument); Fehler des Core bleiben problem+json."""
+    import re
+
+    app = create_app(offline_settings(), core=core_client, checkpointer=InMemorySaver())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent", timeout=30) as http:
+        sid = (await http.post("/agent/sessions", json={"client_id": "1024", "planned_amount_eur": 50000})).json()["session"]["id"]
+        r = await http.get(f"/agent/sessions/{sid}/documentation", headers={"accept-language": "en"})
+        assert r.status_code == 200 and r.headers["content-type"] == "text/html; charset=utf-8"
+        assert re.fullmatch(rf'attachment; filename="Beratungsdokumentation_Kunde-1024_[\d-]+_{sid}\.html"',
+                            r.headers["content-disposition"])
+        assert '<html lang="de">' in r.text and "Keine Prüfung in dieser Sitzung" in r.text
+        missing = await http.get("/agent/sessions/ses-unknown/documentation")
+        assert missing.status_code == 404 and missing.headers["content-type"] == "application/problem+json"
