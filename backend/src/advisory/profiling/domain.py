@@ -346,7 +346,7 @@ def parse_years(text: str) -> dict[str, int] | None:
 
 def parse_objectives(text: str) -> list[str] | None:
     """Nur Ziele aus dem Vokabular: R-05 vergleicht wörtlich mit dem Zielmarkt. Ist ein Teil nicht zuordenbar, ist der
-    ganze Wert unlesbar – Freitext wie „Ruhestandsplanung für die Enkel“ gelangt nicht ungeprüft ins Profil."""
+    ganze Wert unlesbar – „Vermögensaufbau, Urlaubskasse“ gelangt nicht als Freitext ins Profil."""
     out: list[str] = []
     for part in re.split(r"[,;/]|\bund\b", text):
         key = normalize_text(part)
