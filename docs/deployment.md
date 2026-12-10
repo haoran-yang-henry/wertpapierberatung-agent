@@ -12,7 +12,8 @@ flowchart LR
     Agent --> MCP["MCP-Server :8200"] --> Core
   end
   Agent -->|Messages API| LLM["Claude (Anthropic API)"]
-  SM[("Secret Manager<br/>API-Schlüssel, Zugangscode")] -.-> Run
+  Agent -.->|Traces| LF["Langfuse (optional)"]
+  SM[("Secret Manager<br/>API-Schlüssel, Zugangscode,<br/>Langfuse-Key")] -.-> Run
 ```
 
 - Core, MCP-Server und Agent Service laufen in einem Container (`Dockerfile`, `scripts/cloudrun-start.sh`). Core und
@@ -42,16 +43,33 @@ Standardprojekt von gcloud.
 Angelegt wird nur, was fehlt:
 
 - das Artifact-Registry-Repository `advisory`,
-- das Dienstkonto `advisory-prototype-run`, das nur die beiden Secrets lesen darf,
+- das Dienstkonto `advisory-prototype-run`, das nur diese Secrets lesen darf,
 - das Secret `advisory-prototype-anthropic-api-key` mit dem Schlüssel aus `.env`,
 - das Secret `advisory-prototype-access-code` mit einem zufälligen Zugangscode, den das Skript beim ersten Lauf einmal
-  ausgibt.
+  ausgibt,
+- das Secret `advisory-prototype-langfuse-secret-key` mit dem Secret Key aus `.env`, wenn Langfuse eingerichtet ist
+  (siehe unten).
 
 Einen neuen Zugangscode als neue Version des Secrets speichern und danach das Skript erneut ausführen:
 
 ```bash
 printf '%s' 'NEUER_CODE' | gcloud secrets versions add advisory-prototype-access-code --data-file=- --project PROJEKT_ID
 ```
+
+### Monitoring mit Langfuse
+
+Stehen `LANGFUSE_PUBLIC_KEY` und `LANGFUSE_SECRET_KEY` in `.env`, schickt auch die Cloud-Run-Instanz Traces an
+Langfuse: ein Trace je Turn des Beraters (Nachricht oder Bestätigung), gruppiert nach Beratungssitzung. Das Skript übernimmt dafür
+`LANGFUSE_BASE_URL` aus `.env` und setzt die Umgebung auf `cloudrun`, damit sich die Traces in Langfuse von lokalen
+Läufen trennen lassen. Einen anderen Namen setzt `TRACING_ENVIRONMENT=NAME`. Fehlt einer der beiden Schlüssel, bleibt
+das Tracing aus.
+
+- Unter jeder Antwort erscheint dann der Link **Langfuse-Trace**. Alle Besucher sehen ihn, öffnen können ihn nur
+  Mitglieder des Langfuse-Projekts.
+- Die Traces enthalten Gesprächsinhalte und Profildaten. IBAN, E-Mail-Adressen und Telefonnummern werden vorher
+  entfernt.
+- Einen neuen Secret Key wie den Zugangscode als neue Version von `advisory-prototype-langfuse-secret-key` speichern und
+  danach das Skript erneut ausführen.
 
 ## Oberfläche auf GitHub Pages
 
