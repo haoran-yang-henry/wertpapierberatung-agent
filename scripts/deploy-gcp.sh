@@ -7,7 +7,10 @@
 #
 # Projekt: PROJECT, sonst GCP_PROJECT aus .env, sonst das Standardprojekt von gcloud.
 # Optional: REGION (europe-west1), SERVICE (advisory-prototype), REPOSITORY (advisory),
-#           PAGES_ORIGIN (Standard: https://<owner>.github.io aus dem Git-Remote)
+#           PAGES_ORIGIN (Standard: https://<owner>.github.io aus dem Git-Remote),
+#           TRACING_ENVIRONMENT (Langfuse-Umgebung, Standard cloudrun)
+# Langfuse-Tracing: an, wenn LANGFUSE_PUBLIC_KEY und LANGFUSE_SECRET_KEY in .env stehen; der Secret Key geht in
+# Secret Manager, Public Key und LANGFUSE_BASE_URL als Umgebungsvariablen.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -40,6 +43,13 @@ SA_NAME="${SERVICE}-run"
 SA="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 KEY_SECRET="${SERVICE}-anthropic-api-key"
 CODE_SECRET="${SERVICE}-access-code"
+LANGFUSE_SECRET="${SERVICE}-langfuse-secret-key"
+TRACING_ENVIRONMENT=${TRACING_ENVIRONMENT:-cloudrun}
+langfuse=""
+if [ -n "$(env_value LANGFUSE_PUBLIC_KEY | head -c 1)" ] &&
+  [ -n "$(env_value LANGFUSE_SECRET_KEY | head -c 1)" ]; then
+  langfuse=1
+fi
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/${REPOSITORY}/${SERVICE}:$(git rev-parse --short HEAD)-$(date -u +%Y%m%d%H%M%S)"
 run() { gcloud --project "$PROJECT" "$@"; }
 # In einem neuen Projekt greifen frisch aktivierte APIs und neue Dienstkonten oft erst nach ein, zwei Minuten
@@ -80,7 +90,18 @@ if ! secret_exists "$CODE_SECRET"; then
   new_code=$(python3 -c 'import secrets; print(secrets.token_urlsafe(9))')
   retry 6 create_code_secret
 fi
-for secret in "$KEY_SECRET" "$CODE_SECRET"; do
+create_langfuse_secret() {
+  secret_exists "$LANGFUSE_SECRET" ||
+    env_value LANGFUSE_SECRET_KEY | run secrets create "$LANGFUSE_SECRET" --replication-policy automatic --data-file=-
+}
+secrets=("$KEY_SECRET" "$CODE_SECRET")
+secret_vars="ANTHROPIC_API_KEY=${KEY_SECRET}:latest,ACCESS_CODE=${CODE_SECRET}:latest"
+if [ -n "$langfuse" ]; then
+  secret_exists "$LANGFUSE_SECRET" || retry 6 create_langfuse_secret
+  secrets+=("$LANGFUSE_SECRET")
+  secret_vars+=",LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET}:latest"
+fi
+for secret in "${secrets[@]}"; do
   retry 6 run secrets add-iam-policy-binding "$secret" --member "serviceAccount:$SA" \
     --role roles/secretmanager.secretAccessor --condition None >/dev/null
 done
@@ -91,10 +112,20 @@ retry 3 docker push "$IMAGE"
 
 envfile=$(mktemp)
 trap 'rm -f "$envfile"' EXIT
-python3 - "$PAGES_ORIGIN" > "$envfile" <<'PY'
-import json, sys
-print("CORS_ORIGINS: %s" % json.dumps(json.dumps([sys.argv[1]])))
-print('LLM_OFFLINE: "false"')
+lf_public="" lf_base=""
+if [ -n "$langfuse" ]; then
+  lf_public=$(env_value LANGFUSE_PUBLIC_KEY)
+  lf_base=$(env_value LANGFUSE_BASE_URL)
+fi
+LF_PUBLIC_KEY="$lf_public" LF_BASE_URL="${lf_base:-https://cloud.langfuse.com}" LF_ENVIRONMENT="$TRACING_ENVIRONMENT" \
+  python3 - "$PAGES_ORIGIN" > "$envfile" <<'PY'
+import json, os, sys
+env = {"CORS_ORIGINS": json.dumps([sys.argv[1]]), "LLM_OFFLINE": "false"}
+if os.environ["LF_PUBLIC_KEY"]:
+    env |= {"LANGFUSE_PUBLIC_KEY": os.environ["LF_PUBLIC_KEY"], "LANGFUSE_BASE_URL": os.environ["LF_BASE_URL"],
+            "LANGFUSE_TRACING_ENVIRONMENT": os.environ["LF_ENVIRONMENT"]}
+for key, value in env.items():
+    print(f"{key}: {json.dumps(value)}")
 PY
 
 # Eine Instanz: Daten liegen im Speicher. CPU immer zugeteilt: Läufe arbeiten nach einem Verbindungsabbruch weiter.
@@ -102,7 +133,7 @@ retry 3 run run deploy "$SERVICE" --region "$REGION" --image "$IMAGE" --service-
   --port 8080 --cpu 1 --memory 1Gi --concurrency 80 --timeout 3600 \
   --min-instances 0 --max-instances 1 --no-cpu-throttling --cpu-boost \
   --env-vars-file "$envfile" \
-  --set-secrets "ANTHROPIC_API_KEY=${KEY_SECRET}:latest,ACCESS_CODE=${CODE_SECRET}:latest"
+  --set-secrets "$secret_vars"
 
 url=$(run run services describe "$SERVICE" --region "$REGION" --format 'value(status.url)')
 echo
@@ -111,5 +142,10 @@ if [ -n "$new_code" ]; then
   echo "Zugangscode (neu, in Secret Manager: $CODE_SECRET): $new_code"
 else
   echo "Zugangscode: gcloud secrets versions access latest --secret $CODE_SECRET --project $PROJECT"
+fi
+if [ -n "$langfuse" ]; then
+  echo "Langfuse-Tracing: an (Umgebung $TRACING_ENVIRONMENT)"
+else
+  echo "Langfuse-Tracing: aus (LANGFUSE_PUBLIC_KEY und LANGFUSE_SECRET_KEY in .env setzen)"
 fi
 echo "GitHub Pages: gh variable set AGENT_API_URL --body \"$url\"   (docs/deployment.md)"

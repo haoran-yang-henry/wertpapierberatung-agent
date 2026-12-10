@@ -12,7 +12,8 @@ flowchart LR
     Agent --> MCP["MCP server :8200"] --> Core
   end
   Agent -->|Messages API| LLM["Claude (Anthropic API)"]
-  SM[("Secret Manager<br/>API key, access code")] -.-> Run
+  Agent -.->|traces| LF["Langfuse (optional)"]
+  SM[("Secret Manager<br/>API key, access code,<br/>Langfuse key")] -.-> Run
 ```
 
 - Core, MCP server and agent service run in one container (`Dockerfile`, `scripts/cloudrun-start.sh`). Core and MCP
@@ -42,9 +43,11 @@ project.
 It creates only what is missing:
 
 - the Artifact Registry repository `advisory`,
-- the service account `advisory-prototype-run`, which can read only the two secrets,
+- the service account `advisory-prototype-run`, which can read only these secrets,
 - the secret `advisory-prototype-anthropic-api-key` with the key from `.env`,
-- the secret `advisory-prototype-access-code` with a random access code that the script prints once, on the first run.
+- the secret `advisory-prototype-access-code` with a random access code that the script prints once, on the first run,
+- the secret `advisory-prototype-langfuse-secret-key` with the secret key from `.env`, if Langfuse is set up (see
+  below).
 
 To change the access code, store it as a new version of the secret and run the script again:
 
@@ -52,6 +55,19 @@ To change the access code, store it as a new version of the secret and run the s
 printf '%s' 'NEW_CODE' | gcloud secrets versions add advisory-prototype-access-code --data-file=- \
   --project YOUR_PROJECT_ID
 ```
+
+### Monitoring with Langfuse
+
+If `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are in `.env`, the Cloud Run instance also sends traces to Langfuse:
+one trace per advisor turn (a message or a confirmation), grouped by advisory session. The script takes
+`LANGFUSE_BASE_URL` from `.env` and sets the environment to `cloudrun`, so you can tell these traces apart from local
+runs in Langfuse. `TRACING_ENVIRONMENT=NAME` sets a different name. If either key is missing, tracing stays off.
+
+- A **Langfuse-Trace** link then appears under every answer. Every visitor sees it; only members of the Langfuse project
+  can open it.
+- Traces contain conversation content and profile data. IBANs, email addresses and phone numbers are removed first.
+- To change the secret key, store it as a new version of `advisory-prototype-langfuse-secret-key`, as with the access
+  code, and run the script again.
 
 ## Interface on GitHub Pages
 
